@@ -1,15 +1,68 @@
 'use strict';
-const VER='v1 · 30 nov. 2026',KEY='frcards.v1',GR=['F','E','D','C','B','A'],IV=[.007,1,3,7,14,30],DAY=864e5;
+const VER='v2 · 1 déc. 2026',KEY='frcards.v1',CACHE_KEY='fr.cards_cache',GR=['F','E','D','C','B','A'],IV=[.007,1,3,7,14,30],DAY=864e5;
 const DRV_URL=''; // Optionnel : colle ici l'URL de ton Google Apps Script (laisse vide sur un dépôt public et renseigne-la dans Réglages)
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 let S=JSON.parse(localStorage.getItem(KEY)||'null')||{c:{},size:50,auto:true,rate:0.95,ex:{}};
 if(!S.ex)S.ex={};
 if(S.rate==null)S.rate=0.95;
-let cards=[],tab='home',dd='',ddq='',tq='',sess=null,qs='',calM=null,chartN=7,loadErr='',exBusy=new Set();
+let cards=[],tab='home',dd='',ddq='',tq='',sess=null,qs='',calM=null,chartN=7,loadErr='',lastSync=0,exBusy=new Set();
+
+/* ---------- Stockage persistant renforcé (localStorage + IndexedDB + Cache API) ---------- */
+function idbOpen(){
+  return new Promise(res=>{
+    try{
+      if(!window.indexedDB)return res(null);
+      const rq=indexedDB.open('frcards_db',1);
+      rq.onupgradeneeded=()=>{if(!rq.result.objectStoreNames.contains('kv'))rq.result.createObjectStore('kv')};
+      rq.onsuccess=()=>res(rq.result);
+      rq.onerror=()=>res(null);
+    }catch(e){res(null)}
+  });
+}
+async function idbGet(k){
+  const db=await idbOpen();if(!db)return null;
+  return new Promise(res=>{
+    try{
+      const rq=db.transaction('kv','readonly').objectStore('kv').get(k);
+      rq.onsuccess=()=>res(rq.result??null);
+      rq.onerror=()=>res(null);
+    }catch(e){res(null)}
+  });
+}
+async function idbSet(k,v){
+  const db=await idbOpen();if(!db)return;
+  return new Promise(res=>{
+    try{
+      const tx=db.transaction('kv','readwrite');
+      tx.objectStore('kv').put(v,k);
+      tx.oncomplete=()=>res();
+      tx.onerror=()=>res();
+    }catch(e){res()}
+  });
+}
 const dk=t=>{const d=new Date(t);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
 const addD=(d,n)=>{const x=new Date(d);x.setDate(x.getDate()+n);return x};
-const save=()=>localStorage.setItem(KEY,JSON.stringify(S));
+const save=()=>{
+  try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
+  idbSet('state',S);
+};
+function saveCardsCache(list,ts){
+  const pack={cards:list,ts:ts||Date.now()};
+  lastSync=pack.ts;
+  try{localStorage.setItem(CACHE_KEY,JSON.stringify(pack))}catch(e){}
+  idbSet('cards_cache',pack);
+}
+function readCardsCacheSync(){
+  try{
+    const p=JSON.parse(localStorage.getItem(CACHE_KEY)||'null');
+    if(p&&Array.isArray(p.cards)&&p.cards.length)return p;
+  }catch(e){}
+  return null;
+}
+function setCards(list){
+  cards=list.map((c,i)=>({...c,i}));
+}
 const stt=c=>S.c[c.id]||{l:null,due:0,n:0,tags:[]};
 const ens=c=>S.c[c.id]||(S.c[c.id]={l:null,due:0,n:0,tags:[]});
 const gl=c=>{const l=stt(c).l;return l==null?'N':GR[l]};
@@ -108,7 +161,6 @@ function autoExample(c){
   const raw=c.french.trim(),clean=raw.replace(/\s*\([^)]*\)\s*/g,' ').replace(/\s+/g,' ').trim();
   const lo=clean.toLowerCase(),h=hashStr(c.id);
   const words=clean.split(/\s+/);
-  // Déjà une phrase ou expression longue
   if(/[.!?]$/.test(clean)||words.length>=4){
     const tpl=[
       `Dans la conversation, on entend souvent : « ${clean} ».`,
@@ -117,7 +169,6 @@ function autoExample(c){
     ];
     return tpl[h%tpl.length];
   }
-  // Nom avec article (le, la, l', les, un, une, des, du)
   if(/^(le |la |l['’]|les |un |une |des |du )/i.test(lo)){
     const w=lo.replace(/^l’/,"l'");
     const tpl=[
@@ -128,7 +179,6 @@ function autoExample(c){
     ];
     return tpl[h%tpl.length];
   }
-  // Verbe pronominal (se / s')
   if(/^(se |s['’])/i.test(lo)){
     const tpl=[
       `Il est important de ${lo} chaque jour.`,
@@ -137,7 +187,6 @@ function autoExample(c){
     ];
     return tpl[h%tpl.length];
   }
-  // Verbe à l'infinitif (heuristique sur terminaison ou anglais "to ...")
   const isVerb=/^to\s+/i.test(c.english||'')||(words.length===1&&/(er|ir|re|oir|être|avoir|faire|aller)$/i.test(lo)&&!/^(hiver|mer|fer|air|soir|noir|plaisir|souvenir|avenir|loisir|désir|cœur|fleur|heure|beurre|verre|terre|guerre|pierre|livre|arbre|chambre|fenêtre|lettre|maître|prêtre|centre|ventre|monstre|chiffre|coffre|soufre|sucre|encre|ancre|tigre|aigre|maigre|propre|pauvre|libre|sobre|tendre|sombre|membre|nombre|ombre|timbre|chèvre|fièvre|lèvre|lièvre|poivre|cuivre|ivresse)$/i.test(lo));
   if(isVerb){
     const tpl=[
@@ -148,7 +197,6 @@ function autoExample(c){
     ];
     return tpl[h%tpl.length];
   }
-  // Adverbe en -ment
   if(words.length===1&&/ment$/i.test(lo)&&lo.length>5){
     const tpl=[
       `Il a expliqué la situation ${lo}.`,
@@ -157,7 +205,6 @@ function autoExample(c){
     ];
     return tpl[h%tpl.length];
   }
-  // Autres mots (adjectifs, noms sans article, mots courts)
   const tpl=[
     `C'est vraiment ${lo}, tu ne trouves pas ?`,
     `Je trouve cela particulièrement ${lo}.`,
@@ -188,45 +235,70 @@ async function genAiExample(c,force){
     const data=await res.json();
     const txt=(data?.candidates?.[0]?.content?.parts?.[0]?.text||'').trim().replace(/^["«“]|["»”]$/g,'').trim();
     if(txt){S.ex[c.id]=txt;save()}
-  }catch(e){
-    // silencieux : on conserve la phrase auto hors ligne
-  }finally{
+  }catch(e){}
+  finally{
     exBusy.delete(c.id);
     if(sess&&sess.flip&&sess.q[0]&&sess.q[0].id===c.id)review();
   }
 }
 function regenEx(i){const c=cards[i];if(c)genAiExample(c,true)}
 
-/* ---------- Chargement des decks (GitHub decks/ + Google Drive via Apps Script) ---------- */
+/* ---------- Chargement des decks (Cache instantané + synchro Google Drive & GitHub) ---------- */
 const drvUrl=()=>((S.drv??DRV_URL)||'').trim();
-async function loadDrive(u){
-  let data=null;
+const driveCacheKey=()=>new URL('_drive_decks.json',location.href).href;
+async function fetchDriveJson(u){
   const sep=u.includes('?')?'&':'?';
+  let lastE=null;
+  for(let attempt=0;attempt<2;attempt++){
+    try{
+      const r=await fetch(u+sep+'t='+Date.now(),{redirect:'follow',cache:'no-store'});
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      const data=await r.json();
+      if(data&&data.error)throw new Error(data.error);
+      if(!data||!Array.isArray(data.decks))throw new Error('Format JSON invalide');
+      return data;
+    }catch(e){
+      lastE=e;
+      if(attempt===0)await new Promise(r=>setTimeout(r,1200));
+    }
+  }
+  throw lastE||new Error('Réseau indisponible');
+}
+async function readDriveCache(){
+  try{const d=await idbGet('drv_cache');if(d&&Array.isArray(d.decks))return d}catch(e){}
+  try{const c=await caches.open('frcards-data'),m=await c.match(driveCacheKey());if(m)return await m.json()}catch(e){}
+  try{const d=JSON.parse(localStorage.getItem('fr.drv_cache')||'null');if(d&&Array.isArray(d.decks))return d}catch(e){}
+  return null;
+}
+async function writeDriveCache(data){
+  try{await idbSet('drv_cache',data)}catch(e){}
+  try{const c=await caches.open('frcards-data');await c.put(driveCacheKey(),new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}}))}catch(e){}
+  try{localStorage.setItem('fr.drv_cache',JSON.stringify(data))}catch(e){}
+}
+async function loadDrive(u){
+  let data=null,fromNet=false;
   try{
-    const r=await fetch(u+sep+'t='+Date.now(),{redirect:'follow'});
-    if(!r.ok)throw new Error('HTTP '+r.status);
-    data=await r.json();
-    if(data&&data.error)throw new Error(data.error);
-    if(!data||!Array.isArray(data.decks))throw new Error('Format JSON invalide');
-    try{const c=await caches.open('frcards-data');await c.put('./_drive_decks.json',new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}}))}catch(e){}
-    try{localStorage.setItem('fr.drv_cache',JSON.stringify(data))}catch(e){}
+    data=await fetchDriveJson(u);
+    fromNet=true;
+    await writeDriveCache(data);
   }catch(e){
     loadErr='Google Drive inaccessible ('+(e.message||'hors ligne')+') — copie hors ligne utilisée si disponible.';
-    try{const c=await caches.open('frcards-data'),m=await c.match('./_drive_decks.json');if(m)data=await m.json()}catch(e2){}
-    if(!data)try{data=JSON.parse(localStorage.getItem('fr.drv_cache')||'null')}catch(e2){}
+    data=await readDriveCache();
   }
-  if(!data||!Array.isArray(data.decks))return[];
-  return data.decks.flatMap(d=>{
+  if(!data||!Array.isArray(data.decks))return {cards:[],fromNet};
+  const list=data.decks.flatMap(d=>{
     const rows=Array.isArray(d.rows)?d.rows:(d.csv?parseCSV(d.csv):[]);
     return rows.length?toCards(rows,d.name||'Google Sheet'):[];
   });
+  return {cards:list,fromNet};
 }
 async function deckList(){
   let l=null;
   const m=location.hostname.match(/^(.+)\.github\.io$/),p=location.pathname.split('/')[1],repo=p&&!p.includes('.')?p:location.hostname;
   try{if(m){const r=await fetch(`https://api.github.com/repos/${m[1]}/${repo}/contents/decks`);if(r.ok)l=(await r.json()).map(x=>x.name)}}catch(e){}
   if(!l)try{const r=await fetch('decks/index.json',{cache:'no-cache'});if(r.ok)l=await r.json()}catch(e){}
-  if(l)localStorage.setItem('fr.decks',JSON.stringify(l));else l=JSON.parse(localStorage.getItem('fr.decks')||'[]');
+  if(l)try{localStorage.setItem('fr.decks',JSON.stringify(l))}catch(e){}
+  else l=JSON.parse(localStorage.getItem('fr.decks')||'[]');
   return l.filter(n=>/\.csv$/i.test(n));
 }
 async function loadGithub(){
@@ -237,12 +309,15 @@ async function loadGithub(){
   }catch(e){return[]}}));
   return res.flat();
 }
-async function load(){
+async function load(keepOnEmpty){
   loadErr='';
   const u=drvUrl();
-  const [gh,dr]=await Promise.all([loadGithub(),u?loadDrive(u):Promise.resolve([])]);
-  cards=[...gh,...dr];
-  cards.forEach((c,i)=>c.i=i);
+  const [gh,drRes]=await Promise.all([loadGithub(),u?loadDrive(u):Promise.resolve({cards:[],fromNet:true})]);
+  const combined=[...gh,...drRes.cards];
+  if(combined.length>0||!keepOnEmpty||!cards.length){
+    setCards(combined);
+    if(combined.length>0)saveCardsCache(cards,Date.now());
+  }
 }
 
 /* ---------- Audio (voix française de l'appareil) ---------- */
@@ -304,42 +379,49 @@ function rate(r){
 }
 
 /* ---------- Rendu & Vues ---------- */
+function setLock(on){document.body.classList.toggle('in-session',!!on)}
 function render(){
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===tab));
   $('nav').style.display=sess||Q||M?'none':'';
-  sess?review():Q?quizV():M?memoV():({home:homeV,cards:listV,stats:statsV,settings:setV})[tab]();
+  if(sess)review();
+  else if(Q)quizV();
+  else if(M)memoV();
+  else{setLock(false);({home:homeV,cards:listV,stats:statsV,settings:setV})[tab]()}
 }
-function fz(txt,maxPx){
+function fz(txt,maxPx,compact){
   const n=(txt||'').length;
-  const px=n<=10?maxPx:n<=18?Math.round(maxPx*.78):n<=28?Math.round(maxPx*.62):Math.round(maxPx*.48);
-  return `font-size:clamp(22px,6.5vw,${px}px)`;
+  const px=n<=10?maxPx:n<=18?Math.round(maxPx*.82):n<=28?Math.round(maxPx*.68):Math.round(maxPx*.56);
+  return `font-size:clamp(${compact?18:22}px,${compact?'5.5vw':'7.5vw'},${px}px)`;
 }
 function review(anim){
   if(!sess.q.length)return endV();
+  setLock(true);
   const c=sess.q[0],i=cards.indexOf(c),g=gl(c),p=sess.done/sess.total*100;
   const top=`<div class=top><button class=x onclick="quit()">✕</button><div class=bar><i style="width:${p}%"></i></div><span>${sess.done}/${sess.total}${sess.mode==='win'&&sess.fail?' · '+sess.fail+' ✗':''}</span></div>`;
   const ex=getExample(c),loadingAi=exBusy.has(c.id),hasKey=!!(S.gkey||'').trim();
   const exBadge=loadingAi?'<span class=ex-pill>✨ génération…</span>':ex.src==='auto'?'<span class=ex-pill>exemple auto</span>':ex.src==='ai'?'<span class=ex-pill>✨ IA</span>':'';
   const back=`<div class="card bk ${anim?'in':''}">
-    <div class=card-main>
-      <div class=big style="${fz(c.french,42)}">${esc(c.french)}</div>
-      <div class=spk-row>
-        <button class=spk onclick="speak(${i})" title="Écouter le mot en français">🔊</button>
-      </div>
-      <div class=tr-box>
-        ${c.english?`<div class=tr-line><span class=tr-tag>EN</span><span class=tr-en>${esc(c.english)}</span></div>`:''}
-        ${c.chinese?`<div class=tr-line><span class=tr-tag>中文</span><span class=tr-zh>${esc(c.chinese)}</span></div>`:''}
-      </div>
-      <div class=ex-box>
-        <div class=ex-hd>
-          <span>Exemple</span>
-          <div class=ex-act>
-            ${exBadge}
-            ${hasKey&&ex.src!=='sheet'?`<button class=ex-mini onclick="regenEx(${i})" title="Générer une autre phrase">✨</button>`:''}
-            <button class=ex-mini onclick="speakEx(${i})" title="Écouter l'exemple">🔊</button>
-          </div>
+    <div class=bk-scroll>
+      <div class=bk-inner>
+        <div class=bk-head>
+          <div class=big style="${fz(c.french,30,true)}">${esc(c.french)}</div>
+          <button class=spk onclick="speak(${i})" title="Écouter le mot en français">🔊</button>
         </div>
-        <div class=ex-txt>${esc(ex.text)}</div>
+        <div class=tr-box>
+          ${c.english?`<div class=tr-line><span class=tr-tag>EN</span><span class=tr-en>${esc(c.english)}</span></div>`:''}
+          ${c.chinese?`<div class=tr-line><span class=tr-tag>中文</span><span class=tr-zh>${esc(c.chinese)}</span></div>`:''}
+        </div>
+        <div class=ex-box>
+          <div class=ex-hd>
+            <span>Exemple</span>
+            <div class=ex-act>
+              ${exBadge}
+              ${hasKey&&ex.src!=='sheet'?`<button class=ex-mini onclick="regenEx(${i})" title="Générer une autre phrase">✨</button>`:''}
+              <button class=ex-mini onclick="speakEx(${i})" title="Écouter l'exemple">🔊</button>
+            </div>
+          </div>
+          <div class=ex-txt>${esc(ex.text)}</div>
+        </div>
       </div>
     </div>
     <div class=chips>
@@ -350,10 +432,11 @@ function review(anim){
     </div>
   </div>
   <div class=rate>${['Oublié','Difficile','Bien','Facile'].map((t,r)=>`<button style="background:var(--g${'FDBA'[r]})" onclick="rate(${r})">${t}<small>→ ${GR[nl(stt(c).l,r)]}</small></button>`).join('')}</div>`;
-  const front=`<div class=card onclick="flip()"><div class=big style="${fz(c.french,52)}">${esc(c.french)}</div><p class=mu style="margin-top:8px">Touche pour retourner</p></div><div class=rate style="visibility:hidden"><button>x<small>x</small></button></div>`;
+  const front=`<div class=card onclick="flip()"><div class=big style="${fz(c.french,48,false)}">${esc(c.french)}</div><p class=mu style="margin-top:8px">Touche pour retourner</p></div><div class=rate style="visibility:hidden"><button>x<small>x</small></button></div>`;
   $('#view').innerHTML=`<div class=rv>${top}${sess.flip?back:front}</div>`;
 }
 function endV(){
+  setLock(false);
   $('#view').innerHTML=`<div class=rv style="justify-content:center;text-align:center"><h1>Bravo !</h1><p class=mu>${sess.mode==='win'?pl(sess.total,'carte')+' réussie'+(sess.total>1?'s':'')+(sess.fail?' · '+pl(sess.fail,'échec')+' en chemin':' du premier coup'):pl(sess.done,'réponse')}</p><button class=go onclick="quit()">Retour</button></div>`;
 }
 
@@ -417,6 +500,11 @@ function fillList(){
 }
 
 /* ---------- Onglet Réglages ---------- */
+function fmtSync(ts){
+  if(!ts)return '';
+  const d=new Date(ts);
+  return ' · synchro '+d.toLocaleDateString('fr-FR',{day:'numeric',month:'short'})+' à '+d.toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});
+}
 function setV(){
   const d={};cards.forEach(c=>d[c.deck]=(d[c.deck]||0)+1);
   const u=drvUrl(),gk=(S.gkey||'').trim(),exCount=Object.keys(S.ex||{}).length;
@@ -433,7 +521,7 @@ function setV(){
   <input type=password id=gkey placeholder="Clé API Gemini (optionnel)" value="${esc(gk)}" autocomplete="off" spellcheck="false">
   <button class=btn style="margin-top:8px" onclick="saveKey()">Enregistrer la clé API</button>
   ${exCount?`<button class=btn onclick="clearEx()">Vider les exemples IA en cache (${exCount})</button>`:''}
-  <h3>Decks · ${cards.length} cartes</h3>
+  <h3>Decks · ${cards.length} cartes${fmtSync(lastSync)}</h3>
   ${Object.entries(d).sort((a,b)=>collate(a[0],b[0])).map(([k,n])=>`<div class=it style="cursor:default"><div class=m>${esc(k)}</div><span class=mu>${n}</span></div>`).join('')||'<p class=mu>Aucun deck</p>'}
   <button class=btn onclick="reload()">↻ Recharger les decks</button>
   <h3>Sauvegarde de la progression</h3>
@@ -441,17 +529,21 @@ function setV(){
   <label class=btn>Importer une sauvegarde<input type=file accept=".json,application/json" hidden onchange="imp(this.files[0])"></label>
   <h3>Application</h3>
   <button class=btn onclick="upd()">Forcer la mise à jour de l'application</button>
-  <p class=mu style="text-align:center">Version ${VER}</p>
-  <button class=btn style="color:var(--gF)" onclick="rst()">Tout réinitialiser (progression, historique, tags)</button>`;
+  <p class=mu style="text-align:center;margin-top:10px">Version ${VER}</p>`;
 }
-async function saveDrv(){S.drv=($('#drvu').value||'').trim();save();await reload()}
+async function saveDrv(){
+  S.drv=($('#drvu').value||'').trim();
+  save();
+  try{localStorage.removeItem('fr.drv_cache');localStorage.removeItem(CACHE_KEY)}catch(e){}
+  await idbSet('drv_cache',null);
+  await reload();
+}
 function saveKey(){S.gkey=($('#gkey').value||'').trim();save();alert(S.gkey?'Clé API enregistrée sur cet appareil.':'Clé API retirée.');setV()}
 function clearEx(){if(confirm('Effacer les exemples générés par IA en cache ?')){S.ex={};save();setV()}}
 async function upd(){try{const r=await navigator.serviceWorker.getRegistrations();await Promise.all(r.map(x=>x.unregister()));const k=await caches.keys();await Promise.all(k.filter(x=>x!=='frcards-data').map(x=>caches.delete(x)))}catch(e){}location.reload()}
-async function reload(){$('#view').innerHTML='<p class=mu>Chargement…</p>';await load();render()}
+async function reload(){$('#view').innerHTML='<p class=mu>Chargement…</p>';await load(true);render()}
 function exp(){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(S)],{type:'application/json'}));a.download='frcards-progress-'+new Date().toISOString().slice(0,10)+'.json';a.click()}
 async function imp(f){if(!f)return;try{const o=JSON.parse(await f.text());if(!o.c)throw 0;S={size:50,auto:true,rate:0.95,ex:{},...o};save();render();alert('Sauvegarde importée')}catch(e){alert('Fichier invalide')}}
-function rst(){if(confirm('Effacer la progression, l\'historique et les tags ajoutés ?')){S.c={};S.h={};S.ex={};save();render()}}
 
 /* ---------- Historique (Flashcards uniquement) ---------- */
 function calGo(n){let m=calM.m+n,y=calM.y;if(m<0){m=11;y--}if(m>11){m=0;y++}calM={y,m};statsV()}
@@ -541,12 +633,13 @@ function startQ(aud){
 }
 function quizV(){
   if(Q.i>=Q.it.length)return qEnd();
+  setLock(true);
   const x=Q.it[Q.i],a=Q.sel!=null,n=Q.it.length,ex=getExample(x.c);
   const head=Q.aud&&!a
-    ?`<button class=spk style="width:92px;height:92px;font-size:40px" onclick="speak(${x.c.i})">🔊</button><p class=mu style="margin-top:10px">Écoute le mot en français, puis choisis la bonne réponse</p>`
-    :`<div class=big style="${fz(x.c.french,42)}">${esc(x.c.french)}</div>`
-      +(a?`<div class=mu style="font-size:15px;color:var(--tx)">${esc(trPair(x.c))}</div><div class=mu style="font-style:italic;max-width:460px">${esc(ex.text)}</div>`
-        :'<p class=mu style="margin-top:6px">Choisis la bonne traduction</p>');
+    ?`<button class=spk style="width:80px;height:80px;font-size:36px" onclick="speak(${x.c.i})">🔊</button><p class=mu style="margin-top:8px">Écoute le mot en français, puis choisis la bonne réponse</p>`
+    :`<div class=big style="${fz(x.c.french,34,true)}">${esc(x.c.french)}</div>`
+      +(a?`<div class=mu style="font-size:14.5px;color:var(--tx)">${esc(trPair(x.c))}</div><div class=mu style="font-style:italic;max-width:460px;font-size:13px">${esc(ex.text)}</div>`
+        :'<p class=mu style="margin-top:4px">Choisis la bonne traduction</p>');
   const optHtml=(o,k)=>{
     const cls='opt'+(a?(o.id===x.c.id?' ok':k===Q.sel?' ko':' dim'):'');
     const lbl=Q.aud
@@ -568,6 +661,7 @@ function qPick(k){
 function qNext(){Q.i++;Q.sel=null;quizV();if(Q.aud&&Q.i<Q.it.length)speak(Q.it[Q.i].c.i)}
 function qQuit(){Q=null;render()}
 function qEnd(){
+  setLock(false);
   const bad=Q.res.filter(r=>!r.ok);
   $('#view').innerHTML=`<div style="text-align:center"><h1 style="margin-top:24px">${Q.ok}/${Q.it.length}</h1><p class=mu>${Math.round(Q.ok/Q.it.length*100)} % de bonnes réponses · ${Q.aud?'Audio':'Quiz'}</p></div>
   ${bad.length?`<h3>À revoir</h3>${bad.map(r=>`<div class=it onclick="speak(${r.c.i})"><span class=h>${esc(r.c.french)}</span><div class=m><div class=em>${esc(r.c.english)}</div><div class=zh>${esc(r.c.chinese)}</div></div><span>🔊</span></div>`).join('')}`:'<p class=mu style="text-align:center">Aucune erreur 🎉</p>'}
@@ -633,6 +727,7 @@ function mTap(idx){
 function mTileFz(txt){const n=txt.length;return n<=10?'m1':n<=22?'m2':'m3'}
 function memoV(){
   if(M.end)return mEnd();
+  setLock(true);
   const totP=M.boards.reduce((s,b)=>s+b.length,0);
   const prevP=M.boards.slice(0,M.bi).reduce((s,b)=>s+b.length,0);
   const bP=M.boards[M.bi].length,bD=M.tiles.filter(t=>t.done).length/2,allDone=bD===bP;
@@ -649,13 +744,14 @@ function memoV(){
     :`<div class="mfb empty"><span class=mu>Associe chaque mot français à sa traduction</span></div>`;
   const nextBtn=allDone
     ?(M.bi+1<M.boards.length
-      ?`<button class=go style="margin-top:10px" onclick="mNextBoard()">Planche suivante (${M.bi+2}/${M.boards.length}) →</button>`
-      :`<button class=go style="margin-top:10px" onclick="M.end=true;memoV()">Voir le résumé</button>`)
+      ?`<button class=go style="margin-top:4px" onclick="mNextBoard()">Planche suivante (${M.bi+2}/${M.boards.length}) →</button>`
+      :`<button class=go style="margin-top:4px" onclick="M.end=true;memoV()">Voir le résumé</button>`)
     :'';
   $('#view').innerHTML=`<div class=rv><div class=top><button class=x onclick="mQuit()">✕</button><div class=bar><i style="width:${pct}%"></i></div><span>${info}</span></div>
   <div class=mgrid style="--mc:${cols};--mr:${rows}">${tiles}</div>${fb}${nextBtn}</div>`;
 }
 function mEnd(){
+  setLock(false);
   const all=M.boards.flat(),pairs=all.length,sec=Math.max(1,Math.round((M.dur||Date.now()-M.t0)/1000));
   const tm=sec>=60?Math.floor(sec/60)+' min '+String(sec%60).padStart(2,'0')+' s':sec+' s';
   const bad=all.filter(c=>M.miss[c.id]).sort((a,b)=>M.miss[b.id]-M.miss[a.id]);
@@ -668,9 +764,39 @@ function mEnd(){
   <div class=wbtn style="margin-top:16px"><button onclick="mQuit()">Retour</button><button style="background:var(--ac);color:#fff" onclick="startM()">Rejouer</button></div>`;
 }
 
-/* ---------- Démarrage ---------- */
+/* ---------- Démarrage instantané + synchronisation silencieuse ---------- */
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;sess=null;Q=null;mClear();M=null;dd='';render()});
-$('#view').innerHTML='<p class=mu>Chargement…</p>';
-load().then(render);
+
+(async function boot(){
+  // 1. Affichage immédiat depuis le cache local (0 ms d'attente)
+  const syncCache=readCardsCacheSync();
+  if(syncCache){
+    setCards(syncCache.cards);
+    lastSync=syncCache.ts||0;
+    render();
+  }else{
+    $('#view').innerHTML='<p class=mu>Chargement…</p>';
+  }
+
+  // 2. Restauration de secours depuis IndexedDB si localStorage a été purgé
+  const [idbState,idbCards]=await Promise.all([idbGet('state'),idbGet('cards_cache')]);
+  if(idbState&&!S.drv&&idbState.drv){
+    S={...idbState,...S,drv:idbState.drv,c:Object.keys(S.c||{}).length?S.c:(idbState.c||{})};
+    try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
+  }
+  if(!cards.length&&idbCards&&Array.isArray(idbCards.cards)&&idbCards.cards.length){
+    setCards(idbCards.cards);
+    lastSync=idbCards.ts||0;
+    try{localStorage.setItem(CACHE_KEY,JSON.stringify(idbCards))}catch(e){}
+    render();
+  }
+
+  // 3. Synchronisation en arrière-plan sans jamais effacer les decks déjà affichés
+  const prevSig=cards.map(c=>c.id+'|'+c.english+'|'+c.chinese+'|'+c.example).join('\n');
+  await load(true);
+  const nextSig=cards.map(c=>c.id+'|'+c.english+'|'+c.chinese+'|'+c.example).join('\n');
+  if(!sess&&!Q&&!M&&(nextSig!==prevSig||!syncCache))render();
+})();
+
 window.speechSynthesis?.getVoices();
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
