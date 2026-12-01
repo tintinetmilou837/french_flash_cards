@@ -1,0 +1,23 @@
+{
+  "name": "Cartes Français – Flashcards",
+  "short_name": "Français",
+  "description": "Application de flashcards pour réviser le vocabulaire français (EN / 中文 / exemples / audio)",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f6f7f9",
+  "theme_color": "#243b53",
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
