@@ -1,12 +1,12 @@
 'use strict';
-const VER='v2 · 1 déc. 2026',KEY='frcards.v1',CACHE_KEY='fr.cards_cache',GR=['F','E','D','C','B','A'],IV=[.007,1,3,7,14,30],DAY=864e5;
+const VER='v3 · 1 déc. 2026',KEY='frcards.v1',CACHE_KEY='fr.cards_cache',GR=['F','E','D','C','B','A'],IV=[.007,1,3,7,14,30],DAY=864e5;
 const DRV_URL=''; // Optionnel : colle ici l'URL de ton Google Apps Script (laisse vide sur un dépôt public et renseigne-la dans Réglages)
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 let S=JSON.parse(localStorage.getItem(KEY)||'null')||{c:{},size:50,auto:true,rate:0.95,ex:{}};
 if(!S.ex)S.ex={};
 if(S.rate==null)S.rate=0.95;
-let cards=[],tab='home',dd='',ddq='',tq='',sess=null,qs='',calM=null,chartN=7,loadErr='',lastSync=0,exBusy=new Set();
+let cards=[],tab='home',dd='',ddq='',tq='',sess=null,qs='',calM=null,chartN=7,loadErr='',lastSync=0,exBusy=new Set(),exErr={},batchBusy=false,batchMsg='';
 
 /* ---------- Stockage persistant renforcé (localStorage + IndexedDB + Cache API) ---------- */
 function idbOpen(){
@@ -145,103 +145,93 @@ function toCards(rows,deck){
   }).filter(c=>c.french);
 }
 
-/* ---------- Exemples d'utilisation (Sheet → cache IA → phrase auto) ---------- */
-function hashStr(s){let h=0;for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))|0;return Math.abs(h)}
-function prepDe(w){
-  if(/^le\s+/i.test(w))return 'du '+w.replace(/^le\s+/i,'');
-  if(/^les\s+/i.test(w))return 'des '+w.replace(/^les\s+/i,'');
-  return 'de '+w;
-}
-function prepA(w){
-  if(/^le\s+/i.test(w))return 'au '+w.replace(/^le\s+/i,'');
-  if(/^les\s+/i.test(w))return 'aux '+w.replace(/^les\s+/i,'');
-  return 'à '+w;
-}
-function autoExample(c){
-  const raw=c.french.trim(),clean=raw.replace(/\s*\([^)]*\)\s*/g,' ').replace(/\s+/g,' ').trim();
-  const lo=clean.toLowerCase(),h=hashStr(c.id);
-  const words=clean.split(/\s+/);
-  if(/[.!?]$/.test(clean)||words.length>=4){
-    const tpl=[
-      `Dans la conversation, on entend souvent : « ${clean} ».`,
-      `Elle a souri et a dit : « ${clean} ».`,
-      `C'est une expression utile : « ${clean} ».`
-    ];
-    return tpl[h%tpl.length];
-  }
-  if(/^(le |la |l['’]|les |un |une |des |du )/i.test(lo)){
-    const w=lo.replace(/^l’/,"l'");
-    const tpl=[
-      `On a beaucoup parlé ${prepDe(w)} aujourd'hui.`,
-      `J'ai tout de suite remarqué ${w}.`,
-      `Il faut prêter attention ${prepA(w)}.`,
-      `Tu te souviens ${prepDe(w)} ?`
-    ];
-    return tpl[h%tpl.length];
-  }
-  if(/^(se |s['’])/i.test(lo)){
-    const tpl=[
-      `Il est important de ${lo} chaque jour.`,
-      `Avec un peu de pratique, on arrive à ${lo} facilement.`,
-      `Elle préfère ${lo} avant de partir.`
-    ];
-    return tpl[h%tpl.length];
-  }
-  const isVerb=/^to\s+/i.test(c.english||'')||(words.length===1&&/(er|ir|re|oir|être|avoir|faire|aller)$/i.test(lo)&&!/^(hiver|mer|fer|air|soir|noir|plaisir|souvenir|avenir|loisir|désir|cœur|fleur|heure|beurre|verre|terre|guerre|pierre|livre|arbre|chambre|fenêtre|lettre|maître|prêtre|centre|ventre|monstre|chiffre|coffre|soufre|sucre|encre|ancre|tigre|aigre|maigre|propre|pauvre|libre|sobre|tendre|sombre|membre|nombre|ombre|timbre|chèvre|fièvre|lèvre|lièvre|poivre|cuivre|ivresse)$/i.test(lo));
-  if(isVerb){
-    const tpl=[
-      `J'aimerais ${lo} tranquillement ce week-end.`,
-      `Nous devons ${lo} avant la fin de la journée.`,
-      `Il vaut mieux ${lo} dès que possible.`,
-      `Peux-tu m'aider à ${lo} ?`
-    ];
-    return tpl[h%tpl.length];
-  }
-  if(words.length===1&&/ment$/i.test(lo)&&lo.length>5){
-    const tpl=[
-      `Il a expliqué la situation ${lo}.`,
-      `Elle a répondu ${lo} à la question.`,
-      `Tout s'est déroulé ${lo}.`
-    ];
-    return tpl[h%tpl.length];
-  }
-  const tpl=[
-    `C'est vraiment ${lo}, tu ne trouves pas ?`,
-    `Je trouve cela particulièrement ${lo}.`,
-    `Ce mot « ${clean} » revient souvent en français.`,
-    `Dans ce contexte, « ${clean} » convient parfaitement.`
-  ];
-  return tpl[h%tpl.length];
-}
+/* ---------- Exemples d'utilisation (Google Sheet → IA Gemini en cache ; jamais de phrases artificielles) ---------- */
 function getExample(c){
   if(c.example)return {text:c.example,src:'sheet'};
   if(S.ex&&S.ex[c.id])return {text:S.ex[c.id],src:'ai'};
-  return {text:autoExample(c),src:'auto'};
+  return null;
+}
+function aiPromptSingle(c){
+  const ctx=[c.english?`anglais : ${c.english}`:'',c.chinese?`chinois : ${c.chinese}`:''].filter(Boolean).join(' ; ');
+  return `Tu es professeur de français natif. Écris UNE seule phrase d'exemple courte (8 à 16 mots), naturelle, concrète et du quotidien, qui intègre grammaticalement « ${c.french} »${ctx?` (sens : ${ctx})`:''} dans un vrai contexte (conjugue le verbe ou accorde si nécessaire). Interdiction absolue des phrases méta ou entre guillemets comme « il a dit "..." » ou « ce mot signifie... ». Réponds uniquement par la phrase en français, sans traduction ni explication.`;
+}
+async function callGemini(key,prompt,maxTok,jsonMode){
+  const body={
+    contents:[{parts:[{text:prompt}]}],
+    generationConfig:{temperature:0.7,maxOutputTokens:maxTok||100}
+  };
+  if(jsonMode)body.generationConfig.responseMimeType='application/json';
+  const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body)
+  });
+  if(!res.ok){
+    let msg='HTTP '+res.status;
+    try{const j=await res.json();if(j?.error?.message)msg=j.error.message}catch(e){}
+    throw new Error(msg);
+  }
+  const data=await res.json();
+  return (data?.candidates?.[0]?.content?.parts?.[0]?.text||'').trim();
 }
 async function genAiExample(c,force){
   const key=(S.gkey||'').trim();
   if(!key||!c||(c.example&&!force)||(!force&&S.ex[c.id])||exBusy.has(c.id))return;
   exBusy.add(c.id);
+  delete exErr[c.id];
   if(sess&&sess.flip&&sess.q[0]&&sess.q[0].id===c.id)review();
   try{
-    const ctx=[c.english?`anglais: ${c.english}`:'',c.chinese?`chinois: ${c.chinese}`:''].filter(Boolean).join(', ');
-    const prompt=`Écris UNE seule phrase d'exemple courte, naturelle et courante en français utilisant le mot ou l'expression « ${c.french} »${ctx?` (${ctx})`:''}. Réponds uniquement par la phrase en français, sans traduction, sans guillemets, sans explication.`;
-    const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,{
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{temperature:0.7,maxOutputTokens:80}})
-    });
-    if(!res.ok)throw new Error('HTTP '+res.status);
-    const data=await res.json();
-    const txt=(data?.candidates?.[0]?.content?.parts?.[0]?.text||'').trim().replace(/^["«“]|["»”]$/g,'').trim();
+    const raw=await callGemini(key,aiPromptSingle(c),100,false);
+    const txt=raw.replace(/^["«“]|["»”]$/g,'').trim();
     if(txt){S.ex[c.id]=txt;save()}
-  }catch(e){}
-  finally{
+  }catch(e){
+    exErr[c.id]=e.message||'Erreur IA';
+  }finally{
     exBusy.delete(c.id);
     if(sess&&sess.flip&&sess.q[0]&&sess.q[0].id===c.id)review();
   }
 }
+function prefetchExamples(list){
+  const key=(S.gkey||'').trim();
+  if(!key)return;
+  list.slice(0,2).forEach(c=>{if(c&&!c.example&&!S.ex[c.id])genAiExample(c,false)});
+}
 function regenEx(i){const c=cards[i];if(c)genAiExample(c,true)}
+async function fillAllMissingAi(){
+  const key=(S.gkey||'').trim();
+  if(!key||batchBusy)return;
+  const todo=cards.filter(c=>!c.example&&!S.ex[c.id]);
+  if(!todo.length){alert('Toutes tes cartes ont déjà un exemple.');return}
+  batchBusy=true;
+  let done=0;
+  const CHUNK=15;
+  for(let i=0;i<todo.length;i+=CHUNK){
+    const sub=todo.slice(i,i+CHUNK);
+    batchMsg=`Génération en cours : ${done}/${todo.length}…`;
+    if(tab==='settings'&&!sess&&!Q&&!M)setV();
+    const items=sub.map((c,idx)=>`${idx+1}. "${c.french}" (${[c.english,c.chinese].filter(Boolean).join(' / ')})`).join('\n');
+    const prompt=`Tu es professeur de français natif. Pour chaque expression ci-dessous, écris UNE phrase d'exemple courte (8 à 16 mots), naturelle, concrète et du quotidien qui l'intègre grammaticalement (conjugue ou accorde si nécessaire). Interdiction absolue des phrases méta (« il a dit "..." », « ce mot... »).\nRetourne UNIQUEMENT un tableau JSON de ${sub.length} chaînes dans le même ordre.\n\n${items}`;
+    try{
+      const raw=await callGemini(key,prompt,1800,true);
+      const arr=JSON.parse(raw);
+      if(Array.isArray(arr)){
+        arr.forEach((txt,idx)=>{
+          const clean=String(txt||'').trim().replace(/^["«“]|["»”]$/g,'').trim();
+          if(clean&&sub[idx]){S.ex[sub[idx].id]=clean;done++}
+        });
+        save();
+      }
+    }catch(e){
+      batchMsg=`Interrompu après ${done} exemple(s) : ${e.message}`;
+      batchBusy=false;
+      if(tab==='settings'&&!sess&&!Q&&!M)setV();
+      return;
+    }
+  }
+  batchBusy=false;
+  batchMsg=`${done} exemple${done>1?'s':''} généré${done>1?'s':''} et sauvegardé${done>1?'s':''} hors ligne.`;
+  if(tab==='settings'&&!sess&&!Q&&!M)setV();
+}
 
 /* ---------- Chargement des decks (Cache instantané + synchro Google Drive & GitHub) ---------- */
 const drvUrl=()=>((S.drv??DRV_URL)||'').trim();
@@ -335,7 +325,7 @@ function speakText(txt){
   s.speak(u);
 }
 function speak(i,ev){if(ev)ev.stopPropagation();if(cards[i])speakText(cards[i].french)}
-function speakEx(i,ev){if(ev)ev.stopPropagation();if(cards[i])speakText(getExample(cards[i]).text)}
+function speakEx(i,ev){if(ev)ev.stopPropagation();const ex=cards[i]&&getExample(cards[i]);if(ex)speakText(ex.text)}
 
 /* ---------- Tags personnalisés ---------- */
 function tagIdx(i){
@@ -355,7 +345,9 @@ function pick(n){
 }
 function start(){
   const m=S.sm||'std',q=pick(m==='win'?(S.wz||0):S.size);if(!q.length)return;dd='';
-  sess={q,total:q.length,done:0,fail:0,flip:false,rq:new Set(),t0:Date.now(),mode:m};render();
+  sess={q,total:q.length,done:0,fail:0,flip:false,rq:new Set(),t0:Date.now(),mode:m};
+  prefetchExamples(q);
+  render();
 }
 function quit(){sess=null;render()}
 function flip(){
@@ -363,6 +355,7 @@ function flip(){
   const c=sess.q[0];
   if(S.auto)speak(cards.indexOf(c));
   if(S.gkey&&!c.example&&!S.ex[c.id])genAiExample(c,false);
+  prefetchExamples(sess.q.slice(1));
   review(1);
 }
 function rate(r){
@@ -375,7 +368,9 @@ function rate(r){
   }else{
     sess.done++;if(r===0&&!sess.rq.has(c.id)){sess.rq.add(c.id);sess.q.push(c);sess.total++}
   }
-  sess.flip=false;render();
+  sess.flip=false;
+  prefetchExamples(sess.q);
+  render();
 }
 
 /* ---------- Rendu & Vues ---------- */
@@ -398,8 +393,26 @@ function review(anim){
   setLock(true);
   const c=sess.q[0],i=cards.indexOf(c),g=gl(c),p=sess.done/sess.total*100;
   const top=`<div class=top><button class=x onclick="quit()">✕</button><div class=bar><i style="width:${p}%"></i></div><span>${sess.done}/${sess.total}${sess.mode==='win'&&sess.fail?' · '+sess.fail+' ✗':''}</span></div>`;
-  const ex=getExample(c),loadingAi=exBusy.has(c.id),hasKey=!!(S.gkey||'').trim();
-  const exBadge=loadingAi?'<span class=ex-pill>✨ génération…</span>':ex.src==='auto'?'<span class=ex-pill>exemple auto</span>':ex.src==='ai'?'<span class=ex-pill>✨ IA</span>':'';
+  const ex=getExample(c),loadingAi=exBusy.has(c.id),hasKey=!!(S.gkey||'').trim(),errAi=exErr[c.id];
+  let exHtml='';
+  if(ex){
+    const badge=loadingAi?'<span class=ex-pill>✨ génération…</span>':ex.src==='ai'?'<span class=ex-pill>✨ IA</span>':'';
+    exHtml=`<div class=ex-box>
+      <div class=ex-hd>
+        <span>Exemple</span>
+        <div class=ex-act>
+          ${badge}
+          ${hasKey&&ex.src!=='sheet'?`<button class=ex-mini onclick="regenEx(${i})" title="Générer une autre phrase">↻</button>`:''}
+          <button class=ex-mini onclick="speakEx(${i})" title="Écouter l'exemple">🔊</button>
+        </div>
+      </div>
+      <div class=ex-txt>${esc(ex.text)}</div>
+    </div>`;
+  }else if(loadingAi){
+    exHtml=`<div class=ex-box><div class=ex-hd><span>Exemple</span><span class=ex-pill>✨ génération…</span></div><div class=mu>Création d'une phrase naturelle…</div></div>`;
+  }else if(hasKey){
+    exHtml=`<div class=ex-box><div class=ex-hd><span>Exemple</span><button class=ex-mini onclick="regenEx(${i})">✨ Générer</button></div>${errAi?`<div class=mu>${esc(errAi)}</div>`:''}</div>`;
+  }
   const back=`<div class="card bk ${anim?'in':''}">
     <div class=bk-scroll>
       <div class=bk-inner>
@@ -411,17 +424,7 @@ function review(anim){
           ${c.english?`<div class=tr-line><span class=tr-tag>EN</span><span class=tr-en>${esc(c.english)}</span></div>`:''}
           ${c.chinese?`<div class=tr-line><span class=tr-tag>中文</span><span class=tr-zh>${esc(c.chinese)}</span></div>`:''}
         </div>
-        <div class=ex-box>
-          <div class=ex-hd>
-            <span>Exemple</span>
-            <div class=ex-act>
-              ${exBadge}
-              ${hasKey&&ex.src!=='sheet'?`<button class=ex-mini onclick="regenEx(${i})" title="Générer une autre phrase">✨</button>`:''}
-              <button class=ex-mini onclick="speakEx(${i})" title="Écouter l'exemple">🔊</button>
-            </div>
-          </div>
-          <div class=ex-txt>${esc(ex.text)}</div>
-        </div>
+        ${exHtml}
       </div>
     </div>
     <div class=chips>
@@ -484,7 +487,7 @@ function listV(){
   fillList();
 }
 function fillList(){
-  const t=qs.trim().toLowerCase(),v=cards.filter(c=>!t||[c.french,c.english,c.chinese,c.example,c.deck,...tg(c)].join(' ').toLowerCase().includes(t));
+  const t=qs.trim().toLowerCase(),v=cards.filter(c=>!t||[c.french,c.english,c.chinese,c.example,(S.ex&&S.ex[c.id])||'',c.deck,...tg(c)].join(' ').toLowerCase().includes(t));
   $('#ls').innerHTML=v.slice(0,300).map(c=>{const i=cards.indexOf(c),g=gl(c),tgs=tg(c);
     return `<div class=it onclick="tagIdx(${i})">
       <span class=h>${esc(c.french)}</span>
@@ -508,6 +511,7 @@ function fmtSync(ts){
 function setV(){
   const d={};cards.forEach(c=>d[c.deck]=(d[c.deck]||0)+1);
   const u=drvUrl(),gk=(S.gkey||'').trim(),exCount=Object.keys(S.ex||{}).length;
+  const missingEx=cards.filter(c=>!c.example&&!S.ex[c.id]).length;
   $('#view').innerHTML=`<h1>Réglages</h1>
   <label class="btn set-row"><span>Audio au retournement</span><input type=checkbox ${S.auto?'checked':''} onchange="S.auto=this.checked;save()"></label>
   <h3>Vitesse de la voix française</h3>
@@ -516,10 +520,12 @@ function setV(){
   <input type=url id=drvu placeholder="URL Google Apps Script (.../exec?key=...)" value="${esc(u)}" autocomplete="off" spellcheck="false">
   <button class=btn style="margin-top:8px" onclick="saveDrv()">Enregistrer la source et recharger</button>
   ${loadErr?`<p class=err>${esc(loadErr)}</p>`:''}
-  <h3>Phrases d'exemple IA (optionnel)</h3>
-  <p class=mu>Si la colonne exemple est vide dans ton Sheet, l'app invente une phrase hors ligne. Tu peux aussi renseigner une clé API Gemini (stockée uniquement sur ton appareil) pour générer des phrases plus naturelles et variées.</p>
-  <input type=password id=gkey placeholder="Clé API Gemini (optionnel)" value="${esc(gk)}" autocomplete="off" spellcheck="false">
+  <h3>Phrases d'exemple IA (Gemini gratuit)</h3>
+  <p class=mu>Les exemples déjà présents dans ton Google Sheet sont toujours affichés en priorité. Pour les cartes sans exemple (${missingEx}), renseigne une clé API Google AI Studio (stockée uniquement sur ton appareil) afin de générer de vraies phrases naturelles, puis les garder hors ligne.</p>
+  <input type=password id=gkey placeholder="Clé API Gemini (AIza…)" value="${esc(gk)}" autocomplete="off" spellcheck="false">
   <button class=btn style="margin-top:8px" onclick="saveKey()">Enregistrer la clé API</button>
+  ${gk&&missingEx?`<button class=btn ${batchBusy?'disabled':''} onclick="fillAllMissingAi()">${batchBusy?'⏳ Génération en cours…':`✨ Générer les ${missingEx} exemples manquants maintenant`}</button>`:''}
+  ${batchMsg?`<p class=mu style="margin:6px 2px">${esc(batchMsg)}</p>`:''}
   ${exCount?`<button class=btn onclick="clearEx()">Vider les exemples IA en cache (${exCount})</button>`:''}
   <h3>Decks · ${cards.length} cartes${fmtSync(lastSync)}</h3>
   ${Object.entries(d).sort((a,b)=>collate(a[0],b[0])).map(([k,n])=>`<div class=it style="cursor:default"><div class=m>${esc(k)}</div><span class=mu>${n}</span></div>`).join('')||'<p class=mu>Aucun deck</p>'}
@@ -538,8 +544,8 @@ async function saveDrv(){
   await idbSet('drv_cache',null);
   await reload();
 }
-function saveKey(){S.gkey=($('#gkey').value||'').trim();save();alert(S.gkey?'Clé API enregistrée sur cet appareil.':'Clé API retirée.');setV()}
-function clearEx(){if(confirm('Effacer les exemples générés par IA en cache ?')){S.ex={};save();setV()}}
+function saveKey(){S.gkey=($('#gkey').value||'').trim();batchMsg='';save();alert(S.gkey?'Clé API enregistrée sur cet appareil.':'Clé API retirée.');setV()}
+function clearEx(){if(confirm('Effacer les exemples générés par IA en cache ?')){S.ex={};batchMsg='';save();setV()}}
 async function upd(){try{const r=await navigator.serviceWorker.getRegistrations();await Promise.all(r.map(x=>x.unregister()));const k=await caches.keys();await Promise.all(k.filter(x=>x!=='frcards-data').map(x=>caches.delete(x)))}catch(e){}location.reload()}
 async function reload(){$('#view').innerHTML='<p class=mu>Chargement…</p>';await load(true);render()}
 function exp(){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(S)],{type:'application/json'}));a.download='frcards-progress-'+new Date().toISOString().slice(0,10)+'.json';a.click()}
@@ -604,9 +610,9 @@ function tableV(){
   if(cards.length)tFill();
 }
 function tFill(){
-  const t=tq.trim().toLowerCase(),r=vis().filter(c=>!t||[c.french,c.english,c.chinese,c.example,c.deck,...tg(c)].join(' ').toLowerCase().includes(t));
+  const t=tq.trim().toLowerCase(),r=vis().filter(c=>!t||[c.french,c.english,c.chinese,c.example,(S.ex&&S.ex[c.id])||'',c.deck,...tg(c)].join(' ').toLowerCase().includes(t));
   $('#tn').textContent=pl(r.length,'carte')+' · touche un mot en français pour l\'entendre';
-  $('#tbd').innerHTML=r.map(c=>`<div class=tr><b class=h onclick="speak(${c.i})">${esc(c.french)}</b><span class=e>${esc(c.english)}</span><span class=z>${esc(c.chinese)}</span><span class=ex>${esc(getExample(c).text)}</span></div>`).join('');
+  $('#tbd').innerHTML=r.map(c=>{const ex=getExample(c);return `<div class=tr><b class=h onclick="speak(${c.i})">${esc(c.french)}</b><span class=e>${esc(c.english)}</span><span class=z>${esc(c.chinese)}</span><span class=ex>${ex?esc(ex.text):'—'}</span></div>`}).join('');
 }
 
 /* ---------- Quiz & Mode Audio ---------- */
@@ -638,7 +644,7 @@ function quizV(){
   const head=Q.aud&&!a
     ?`<button class=spk style="width:80px;height:80px;font-size:36px" onclick="speak(${x.c.i})">🔊</button><p class=mu style="margin-top:8px">Écoute le mot en français, puis choisis la bonne réponse</p>`
     :`<div class=big style="${fz(x.c.french,34,true)}">${esc(x.c.french)}</div>`
-      +(a?`<div class=mu style="font-size:14.5px;color:var(--tx)">${esc(trPair(x.c))}</div><div class=mu style="font-style:italic;max-width:460px;font-size:13px">${esc(ex.text)}</div>`
+      +(a?`<div class=mu style="font-size:14.5px;color:var(--tx)">${esc(trPair(x.c))}</div>${ex?`<div class=mu style="font-style:italic;max-width:460px;font-size:13px">${esc(ex.text)}</div>`:''}`
         :'<p class=mu style="margin-top:4px">Choisis la bonne traduction</p>');
   const optHtml=(o,k)=>{
     const cls='opt'+(a?(o.id===x.c.id?' ok':k===Q.sel?' ko':' dim'):'');
@@ -739,8 +745,9 @@ function memoV(){
     const cls=['mt',t.k,t.done?'ok':'',open&&!bad?'sel':'',bad?'ko':'',mTileFz(txt)].filter(Boolean).join(' ');
     return `<button class="${cls}"${t.done?' disabled':''} onclick="mTap(${idx})"><span>${esc(txt)}</span></button>`;
   }).join('');
+  const lastEx=M.last?getExample(M.last):null;
   const fb=M.last
-    ?`<div class=mfb onclick="speak(${M.last.i})"><b class=h>${esc(M.last.french)}</b><div class=m>${esc(trPair(M.last))}<small>${esc(getExample(M.last).text)}</small></div><span>🔊</span></div>`
+    ?`<div class=mfb onclick="speak(${M.last.i})"><b class=h>${esc(M.last.french)}</b><div class=m>${esc(trPair(M.last))}${lastEx?`<small>${esc(lastEx.text)}</small>`:''}</div><span>🔊</span></div>`
     :`<div class="mfb empty"><span class=mu>Associe chaque mot français à sa traduction</span></div>`;
   const nextBtn=allDone
     ?(M.bi+1<M.boards.length
@@ -768,7 +775,6 @@ function mEnd(){
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;sess=null;Q=null;mClear();M=null;dd='';render()});
 
 (async function boot(){
-  // 1. Affichage immédiat depuis le cache local (0 ms d'attente)
   const syncCache=readCardsCacheSync();
   if(syncCache){
     setCards(syncCache.cards);
@@ -778,7 +784,6 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.
     $('#view').innerHTML='<p class=mu>Chargement…</p>';
   }
 
-  // 2. Restauration de secours depuis IndexedDB si localStorage a été purgé
   const [idbState,idbCards]=await Promise.all([idbGet('state'),idbGet('cards_cache')]);
   if(idbState&&!S.drv&&idbState.drv){
     S={...idbState,...S,drv:idbState.drv,c:Object.keys(S.c||{}).length?S.c:(idbState.c||{})};
@@ -791,7 +796,6 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.
     render();
   }
 
-  // 3. Synchronisation en arrière-plan sans jamais effacer les decks déjà affichés
   const prevSig=cards.map(c=>c.id+'|'+c.english+'|'+c.chinese+'|'+c.example).join('\n');
   await load(true);
   const nextSig=cards.map(c=>c.id+'|'+c.english+'|'+c.chinese+'|'+c.example).join('\n');
