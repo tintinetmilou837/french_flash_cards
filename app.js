@@ -1,12 +1,21 @@
 'use strict';
-const VER='v3 · 1 déc. 2026',KEY='frcards.v1',CACHE_KEY='fr.cards_cache',GR=['F','E','D','C','B','A'],IV=[.007,1,3,7,14,30],DAY=864e5;
+const VER='v4 · 1 déc. 2026',KEY='frcards.v1',CACHE_KEY='fr.cards_cache',EX_STORE_KEY='fr.examples.v1',GR=['F','E','D','C','B','A'],IV=[.007,1,3,7,14,30],DAY=864e5;
 const DRV_URL=''; // Optionnel : colle ici l'URL de ton Google Apps Script (laisse vide sur un dépôt public et renseigne-la dans Réglages)
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 let S=JSON.parse(localStorage.getItem(KEY)||'null')||{c:{},size:50,auto:true,rate:0.95,ex:{}};
 if(!S.ex)S.ex={};
 if(S.rate==null)S.rate=0.95;
-let cards=[],tab='home',dd='',ddq='',tq='',sess=null,qs='',calM=null,chartN=7,loadErr='',lastSync=0,exBusy=new Set(),exErr={},batchBusy=false,batchMsg='';
+
+// Stockage permanent et illimité des phrases d'exemple (séparé de S pour éviter toute limite)
+// EX : exemples téléchargés ou importés sur l'appareil (clé = mot français normalisé)
+// EXM : exemples édités manuellement par l'utilisateur (prioritaires sur tout)
+// REPO_EX : exemples chargés depuis decks/examples.json sur GitHub
+let EX={},EXM={},REPO_EX={};
+try{const p=JSON.parse(localStorage.getItem(EX_STORE_KEY)||'null');if(p&&typeof p==='object'){EX=p.ex||{};EXM=p.exm||{}}}catch(e){}
+
+let cards=[],tab='home',dd='',ddq='',tq='',sess=null,qs='',calM=null,chartN=7,loadErr='',lastSync=0;
+let exBusy=new Set(),dlState={run:false,stop:false,done:0,total:0,found:0,msg:''},editModal=null;
 
 /* ---------- Stockage persistant renforcé (localStorage + IndexedDB + Cache API) ---------- */
 function idbOpen(){
@@ -47,6 +56,11 @@ const save=()=>{
   try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
   idbSet('state',S);
 };
+function saveExamples(){
+  const pack={ex:EX,exm:EXM};
+  idbSet('examples_store',pack); // sans limite de taille
+  try{localStorage.setItem(EX_STORE_KEY,JSON.stringify(pack))}catch(e){}
+}
 function saveCardsCache(list,ts){
   const pack={cards:list,ts:ts||Date.now()};
   lastSync=pack.ts;
@@ -60,9 +74,7 @@ function readCardsCacheSync(){
   }catch(e){}
   return null;
 }
-function setCards(list){
-  cards=list.map((c,i)=>({...c,i}));
-}
+function setCards(list){cards=list.map((c,i)=>({...c,i}))}
 const stt=c=>S.c[c.id]||{l:null,due:0,n:0,tags:[]};
 const ens=c=>S.c[c.id]||(S.c[c.id]={l:null,due:0,n:0,tags:[]});
 const gl=c=>{const l=stt(c).l;return l==null?'N':GR[l]};
@@ -145,92 +157,369 @@ function toCards(rows,deck){
   }).filter(c=>c.french);
 }
 
-/* ---------- Exemples d'utilisation (Google Sheet → IA Gemini en cache ; jamais de phrases artificielles) ---------- */
-function getExample(c){
-  if(c.example)return {text:c.example,src:'sheet'};
-  if(S.ex&&S.ex[c.id])return {text:S.ex[c.id],src:'ai'};
+/* ---------- Phrases d'exemple durables (Manuel → Sheet → decks/examples.json → Cache Tatoeba) ---------- */
+const exKey=s=>String(s??'').trim().toLowerCase().replace(/[’\x60]/g,"'").replace(/\s+/g,' ');
+function normExVal(v){
+  if(!v)return null;
+  if(typeof v==='string'){const t=v.trim();return t?{fr:t,en:''}:null}
+  if(typeof v==='object'){
+    const fr=String(v.fr||v.french||v.text||v.sentence||'').trim();
+    const en=String(v.en||v.english||v.tr||'').trim();
+    return fr?{fr,en}:null;
+  }
   return null;
 }
-function aiPromptSingle(c){
-  const ctx=[c.english?`anglais : ${c.english}`:'',c.chinese?`chinois : ${c.chinese}`:''].filter(Boolean).join(' ; ');
-  return `Tu es professeur de français natif. Écris UNE seule phrase d'exemple courte (8 à 16 mots), naturelle, concrète et du quotidien, qui intègre grammaticalement « ${c.french} »${ctx?` (sens : ${ctx})`:''} dans un vrai contexte (conjugue le verbe ou accorde si nécessaire). Interdiction absolue des phrases méta ou entre guillemets comme « il a dit "..." » ou « ce mot signifie... ». Réponds uniquement par la phrase en français, sans traduction ni explication.`;
+function getExample(c){
+  if(!c)return null;
+  const k=exKey(c.french);
+  const m=normExVal(EXM[k]);if(m)return {...m,src:'manual'};
+  if(c.example&&c.example.trim())return {fr:c.example.trim(),en:'',src:'sheet'};
+  const r=normExVal(REPO_EX[k]);if(r)return {...r,src:'repo'};
+  const d=normExVal(EX[k]);if(d)return {...d,src:'cache'};
+  const old=normExVal(S.ex&&S.ex[c.id]);if(old)return {...old,src:'cache'};
+  return null;
 }
-async function callGemini(key,prompt,maxTok,jsonMode){
-  const body={
-    contents:[{parts:[{text:prompt}]}],
-    generationConfig:{temperature:0.7,maxOutputTokens:maxTok||100}
-  };
-  if(jsonMode)body.generationConfig.responseMimeType='application/json';
+
+/* ---------- Recherche Tatoeba en français (articles, réfléchis, structures multi-mots, conjugaisons) ---------- */
+const FR_STOP=new Set(['le','la','les','un','une','des','du','de','d','au','aux','à','a','en','dans','sur','sous','pour','par','avec','sans','vers','chez','entre','contre','se','s','ce','cette','ces','mon','ma','mes','ton','ta','tes','son','sa','ses','notre','votre','leur','être','avoir','faire','qqn','qch','quelqu','quelque','chose','et','ou','ne','pas','plus','que','qui','qu']);
+function stripAcc(s){return s.normalize('NFD').replace(/[\u0300-\u036f]/g,'')}
+function cleanFrenchExpr(raw){
+  let s=String(raw||'').replace(/[’\x60]/g,"'").replace(/\([^)]*\)/g,' ').replace(/\[[^\]]*\]/g,' ');
+  s=s.split(/[\/;]/)[0]; // prend la forme principale si plusieurs variantes séparées par / ou ;
+  s=s.replace(/\b(qqn|qch|qqch|quelqu'un|quelque chose)\b/gi,' ');
+  s=s.replace(/(\.{2,}|…|~|—|–)/g,' ').replace(/\s+/g,' ').trim();
+  return s;
+}
+function buildQueries(raw){
+  const clean=cleanFrenchExpr(raw);
+  if(!clean)return [];
+  const out=[],add=q=>{const t=q.trim();if(t&&!out.includes(t))out.push(t)};
+  const words=clean.split(/\s+/);
+
+  // 1. Expression complète (exacte entre guillemets si plusieurs mots)
+  add(words.length>1?`"${clean}"`:clean);
+
+  // 2. Sans article / pronom réfléchi / préposition initiale
+  const noLead=clean
+    .replace(/^(le |la |l'|les |un |une |des |du |de la |de l'|d'|au |aux |à la |à l'|à |se |s'|ne )/i,'')
+    .trim();
+  if(noLead&&noLead!==clean){
+    const nw=noLead.split(/\s+/);
+    add(nw.length>1?`"${noLead}"`:noLead);
+  }
+
+  // 3. Préposition + article au début (ex: "sur un site d'achat en ligne" -> "site d'achat en ligne" -> "achat en ligne")
+  const noPrep=clean
+    .replace(/^(sur |dans |en |avec |sans |pour |par |vers |chez |contre |entre |sous |devant |derrière |avant |après |pendant |depuis )+(un |une |des |le |la |l'|les |du |de la |de l'|mon |ma |son |sa )?/i,'')
+    .trim();
+  if(noPrep&&noPrep!==clean&&noPrep!==noLead){
+    const pw=noPrep.split(/\s+/);
+    add(pw.length>1?`"${noPrep}"`:noPrep);
+    // Aussi sans guillemets pour tolérer des variantes de prépositions/conjugaisons
+    if(pw.length>1)add(noPrep);
+  }
+
+  // 4. Pour les expressions longues (4+ mots) ou structures multi-parties : mots-clés significatifs
+  const tokens=clean.replace(/['’]/g,' ').split(/[^a-zA-ZÀ-ÿœæŒÆ-]+/).filter(w=>w.length>=2);
+  const sig=tokens.filter(w=>!FR_STOP.has(w.toLowerCase()));
+  if(words.length>1&&sig.length>=2){
+    add(sig.slice(0,3).join(' '));
+    // Sous-expression de fin (ex: "site d'achat en ligne" -> "achat en ligne")
+    const tail=noPrep.replace(/^[^']+'\s*/,'').trim();
+    if(tail&&tail.split(/\s+/).length>=2&&tail!==noPrep)add(`"${tail}"`);
+  }
+  // 5. Fallback ultime sur le mot principal le plus long si rien d'autre ne marche
+  if(sig.length===1&&sig[0].toLowerCase()!==noLead.toLowerCase())add(sig[0]);
+
+  return out.slice(0,5);
+}
+function matchTokens(raw){
+  const clean=cleanFrenchExpr(raw);
+  const tokens=clean.replace(/['’]/g,' ').split(/[^a-zA-ZÀ-ÿœæŒÆ-]+/).map(w=>w.toLowerCase()).filter(w=>w.length>=2);
+  const sig=tokens.filter(w=>!FR_STOP.has(w));
+  return sig.length?sig:tokens;
+}
+function sentenceMatches(sent,raw,tokens){
+  const sLow=sent.toLowerCase().replace(/[’\x60]/g,"'");
+  const sPlain=stripAcc(sLow);
+  const clean=cleanFrenchExpr(raw).toLowerCase();
+  if(clean&&sLow.includes(clean))return 2; // correspondance exacte
+  if(!tokens.length)return 0;
+  let hit=0;
+  for(const tk of tokens){
+    const p=stripAcc(tk);
+    // Tolère conjugaisons/pluriels (radical >= 4 lettres pour verbes/noms)
+    let stem=p;
+    if(p.length>=5&&/(er|ir|re|oir)$/.test(p))stem=p.slice(0,-2);
+    else if(p.length>=6&&/ment$/.test(p))stem=p.slice(0,-4);
+    else if(p.length>=5&&/s$/.test(p))stem=p.slice(0,-1);
+    const rx=new RegExp('(^|[^a-z])'+stem.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'i');
+    if(rx.test(sPlain))hit++;
+  }
+  const need=tokens.length<=2?tokens.length:Math.ceil(tokens.length*0.65);
+  return hit>=need?1:0;
+}
+function extractTransEn(item){
+  const tr=item.translations;
+  if(!Array.isArray(tr))return '';
+  const flat=tr.flat ? tr.flat(2) : [].concat(...tr);
+  const en=flat.find(t=>t&&(t.lang==='eng'||t.lang==='en')&&t.text);
+  return en?String(en.text).trim():'';
+}
+async function queryTatoebaApi(q){
+  const urls=[
+    `https://api.tatoeba.org/unstable/sentences?lang=fra&q=${encodeURIComponent(q)}&sort=relevance&limit=20`,
+    `https://tatoeba.org/en/api_v0/search?from=fra&query=${encodeURIComponent(q)}&sort=relevance`
+  ];
+  let lastErr=null;
+  for(const url of urls){
+    try{
+      const r=await fetch(url,{headers:{Accept:'application/json'}});
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      const j=await r.json();
+      const arr=Array.isArray(j.data)?j.data:(Array.isArray(j.results)?j.results:null);
+      if(arr)return arr;
+    }catch(e){lastErr=e}
+  }
+  throw lastErr||new Error('Tatoeba indisponible');
+}
+async function fetchTatoebaExample(c){
+  const queries=buildQueries(c.french);
+  const tokens=matchTokens(c.french);
+  let best=null,netOk=false;
+
+  for(let qi=0;qi<queries.length;qi++){
+    let items=[];
+    try{
+      items=await queryTatoebaApi(queries[qi]);
+      netOk=true;
+    }catch(e){
+      if(!netOk&&qi===queries.length-1)throw e;
+      continue;
+    }
+    for(const it of items){
+      if(!it||it.lang!=='fra'||!it.text)continue;
+      const txt=String(it.text).trim();
+      if(txt.length<12||txt.length>150)continue;
+      const m=sentenceMatches(txt,c.french,tokens);
+      if(!m)continue;
+      const en=extractTransEn(it);
+      let score=(m===2?60:30)-qi*8;
+      if(txt.length>=24&&txt.length<=92)score+=22;
+      else if(txt.length<=120)score+=10;
+      if(/[.!?]$/.test(txt))score+=6;
+      if(en)score+=12;
+      if(!best||score>best.score)best={fr:txt,en,score};
+    }
+    if(best&&best.score>=75)break;
+  }
+  return best?{fr:best.fr,en:best.en}:null;
+}
+
+/* ---------- Fallback Gemini optionnel (uniquement si l'utilisateur a renseigné une clé dans Option avancée) ---------- */
+async function fetchGeminiExample(c){
+  const key=(S.gkey||'').trim();
+  if(!key)return null;
+  const ctx=[c.english?`anglais : ${c.english}`:'',c.chinese?`chinois : ${c.chinese}`:''].filter(Boolean).join(' ; ');
+  const prompt=`Tu es professeur de français natif. Écris UNE seule phrase d'exemple courte (8 à 15 mots), naturelle et du quotidien intégrant grammaticalement « ${c.french} »${ctx?` (${ctx})`:''} dans une vraie situation (conjugue ou accorde si nécessaire), suivie de sa traduction anglaise courte.\nRetourne UNIQUEMENT un objet JSON : {"fr":"...","en":"..."}`;
   const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,{
     method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify(body)
+    body:JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{temperature:0.7,maxOutputTokens:160,responseMimeType:'application/json'}})
   });
-  if(!res.ok){
-    let msg='HTTP '+res.status;
-    try{const j=await res.json();if(j?.error?.message)msg=j.error.message}catch(e){}
-    throw new Error(msg);
-  }
-  const data=await res.json();
-  return (data?.candidates?.[0]?.content?.parts?.[0]?.text||'').trim();
-}
-async function genAiExample(c,force){
-  const key=(S.gkey||'').trim();
-  if(!key||!c||(c.example&&!force)||(!force&&S.ex[c.id])||exBusy.has(c.id))return;
-  exBusy.add(c.id);
-  delete exErr[c.id];
-  if(sess&&sess.flip&&sess.q[0]&&sess.q[0].id===c.id)review();
+  if(!res.ok)return null;
+  const j=await res.json();
+  const raw=(j?.candidates?.[0]?.content?.parts?.[0]?.text||'').trim();
   try{
-    const raw=await callGemini(key,aiPromptSingle(c),100,false);
-    const txt=raw.replace(/^["«“]|["»”]$/g,'').trim();
-    if(txt){S.ex[c.id]=txt;save()}
+    const o=JSON.parse(raw);
+    const fr=String(o.fr||'').trim(),en=String(o.en||'').trim();
+    return fr?{fr,en}:null;
+  }catch(e){return null}
+}
+
+async function fetchExampleForCard(c){
+  const k=exKey(c.french);
+  if(!k)return null;
+  let found=null;
+  try{
+    found=await fetchTatoebaExample(c);
   }catch(e){
-    exErr[c.id]=e.message||'Erreur IA';
+    // Hors ligne ou erreur réseau : ne JAMAIS mettre d'échec en cache
+    return null;
+  }
+  if(!found&&(S.gkey||'').trim()){
+    try{found=await fetchGeminiExample(c)}catch(e){}
+  }
+  if(found&&found.fr){
+    EX[k]={fr:found.fr,en:found.en||''};
+    saveExamples();
+    return EX[k];
+  }
+  return null;
+}
+
+async function lookupOnFlip(c){
+  if(!c||getExample(c)||!navigator.onLine)return;
+  const k=exKey(c.french);
+  if(!k||exBusy.has(k))return;
+  exBusy.add(k);
+  try{
+    const found=await fetchExampleForCard(c);
+    if(found&&sess&&sess.flip&&sess.q[0]&&exKey(sess.q[0].french)===k)review();
   }finally{
-    exBusy.delete(c.id);
-    if(sess&&sess.flip&&sess.q[0]&&sess.q[0].id===c.id)review();
+    exBusy.delete(k);
   }
 }
-function prefetchExamples(list){
-  const key=(S.gkey||'').trim();
-  if(!key)return;
-  list.slice(0,2).forEach(c=>{if(c&&!c.example&&!S.ex[c.id])genAiExample(c,false)});
+
+/* ---------- Téléchargement en une passe + Export/Import examples.json ---------- */
+function missingExampleCards(){
+  const seen=new Set(),out=[];
+  for(const c of cards){
+    const k=exKey(c.french);
+    if(!k||seen.has(k)||getExample(c))continue;
+    seen.add(k);out.push(c);
+  }
+  return out;
 }
-function regenEx(i){const c=cards[i];if(c)genAiExample(c,true)}
-async function fillAllMissingAi(){
-  const key=(S.gkey||'').trim();
-  if(!key||batchBusy)return;
-  const todo=cards.filter(c=>!c.example&&!S.ex[c.id]);
-  if(!todo.length){alert('Toutes tes cartes ont déjà un exemple.');return}
-  batchBusy=true;
-  let done=0;
-  const CHUNK=15;
-  for(let i=0;i<todo.length;i+=CHUNK){
-    const sub=todo.slice(i,i+CHUNK);
-    batchMsg=`Génération en cours : ${done}/${todo.length}…`;
-    if(tab==='settings'&&!sess&&!Q&&!M)setV();
-    const items=sub.map((c,idx)=>`${idx+1}. "${c.french}" (${[c.english,c.chinese].filter(Boolean).join(' / ')})`).join('\n');
-    const prompt=`Tu es professeur de français natif. Pour chaque expression ci-dessous, écris UNE phrase d'exemple courte (8 à 16 mots), naturelle, concrète et du quotidien qui l'intègre grammaticalement (conjugue ou accorde si nécessaire). Interdiction absolue des phrases méta (« il a dit "..." », « ce mot... »).\nRetourne UNIQUEMENT un tableau JSON de ${sub.length} chaînes dans le même ordre.\n\n${items}`;
+async function downloadAllExamples(){
+  if(dlState.run)return;
+  const todo=missingExampleCards();
+  if(!todo.length){dlState.msg='Toutes tes cartes ont déjà une phrase d\'exemple.';setV();return}
+  dlState={run:true,stop:false,done:0,total:todo.length,found:0,msg:''};
+  setV();
+  let netFail=0;
+  for(const c of todo){
+    if(dlState.stop)break;
     try{
-      const raw=await callGemini(key,prompt,1800,true);
-      const arr=JSON.parse(raw);
-      if(Array.isArray(arr)){
-        arr.forEach((txt,idx)=>{
-          const clean=String(txt||'').trim().replace(/^["«“]|["»”]$/g,'').trim();
-          if(clean&&sub[idx]){S.ex[sub[idx].id]=clean;done++}
-        });
-        save();
-      }
+      const r=await fetchExampleForCard(c);
+      if(r){dlState.found++;netFail=0}
     }catch(e){
-      batchMsg=`Interrompu après ${done} exemple(s) : ${e.message}`;
-      batchBusy=false;
-      if(tab==='settings'&&!sess&&!Q&&!M)setV();
-      return;
+      netFail++;
+      if(netFail>=5){dlState.msg='Connexion interrompue — reprends plus tard, ce qui est trouvé est déjà sauvegardé.';break}
     }
+    dlState.done++;
+    if(tab==='settings'&&!sess&&!Q&&!M)setV();
+    await new Promise(r=>setTimeout(r,220));
   }
-  batchBusy=false;
-  batchMsg=`${done} exemple${done>1?'s':''} généré${done>1?'s':''} et sauvegardé${done>1?'s':''} hors ligne.`;
+  const stopped=dlState.stop;
+  dlState.run=false;dlState.stop=false;
+  if(!dlState.msg){
+    dlState.msg=(stopped?'Arrêté : ':'Terminé : ')+`${dlState.found} exemple${dlState.found>1?'s':''} trouvé${dlState.found>1?'s':''} sur ${dlState.done} mot${dlState.done>1?'s':''}, enregistré${dlState.found>1?'s':''} hors ligne.`;
+  }
   if(tab==='settings'&&!sess&&!Q&&!M)setV();
+}
+function stopDownloadExamples(){if(dlState.run)dlState.stop=true}
+
+function buildExportExamples(){
+  const out={};
+  // Inclut REPO_EX, EX, exemples du Sheet, et EXM (les éditions manuelles gagnent)
+  const put=(k,v)=>{const n=normExVal(v);if(k&&n)out[k]=n.en?{fr:n.fr,en:n.en}:{fr:n.fr}};
+  Object.entries(REPO_EX).forEach(([k,v])=>put(k,v));
+  Object.entries(EX).forEach(([k,v])=>put(k,v));
+  cards.forEach(c=>{if(c.example&&c.example.trim())put(exKey(c.french),{fr:c.example.trim(),en:''})});
+  Object.entries(EXM).forEach(([k,v])=>put(k,v));
+  const sorted={};
+  Object.keys(out).sort(collate).forEach(k=>sorted[k]=out[k]);
+  return sorted;
+}
+function exportExamplesJson(){
+  const data=buildExportExamples();
+  const n=Object.keys(data).length;
+  if(!n){alert('Aucun exemple à exporter pour l\'instant.');return}
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  a.download='examples.json';
+  a.click();
+}
+async function importExamplesJson(f){
+  if(!f)return;
+  try{
+    const o=JSON.parse(await f.text());
+    if(!o||typeof o!=='object'||Array.isArray(o))throw 0;
+    let n=0;
+    for(const [k,v] of Object.entries(o)){
+      const nk=exKey(k),nv=normExVal(v);
+      if(nk&&nv){EX[nk]=nv;n++}
+    }
+    saveExamples();
+    dlState.msg=`${n} exemple${n>1?'s':''} importé${n>1?'s':''} et sauvegardé${n>1?'s':''} hors ligne.`;
+    render();
+  }catch(e){alert('Fichier examples.json invalide')}
+}
+async function loadRepoExamples(){
+  let data=null;
+  try{
+    const r=await fetch('decks/examples.json',{cache:'no-cache'});
+    if(r.ok)data=await r.json();
+  }catch(e){}
+  if(data&&typeof data==='object'&&!Array.isArray(data)){
+    const clean={};
+    for(const [k,v] of Object.entries(data)){
+      const nk=exKey(k),nv=normExVal(v);
+      if(nk&&nv)clean[nk]=nv;
+    }
+    REPO_EX=clean;
+    idbSet('repo_examples',REPO_EX);
+  }else{
+    const cached=await idbGet('repo_examples');
+    if(cached&&typeof cached==='object')REPO_EX=cached;
+  }
+}
+
+/* ---------- Édition manuelle d'un exemple (✎) ---------- */
+function openExEdit(i){
+  const c=cards[i];if(!c)return;
+  const cur=getExample(c);
+  editModal={i,c,fr:cur?cur.fr:'',en:cur?cur.en:'',hasCustom:!!(EXM[exKey(c.french)]||EX[exKey(c.french)])};
+  renderModal();
+}
+function closeExEdit(){editModal=null;const m=$('#ex-modal');if(m)m.remove()}
+function saveExEdit(){
+  if(!editModal)return;
+  const k=exKey(editModal.c.french);
+  const fr=($('#ex-fr')?.value||'').trim();
+  const en=($('#ex-en')?.value||'').trim();
+  if(fr){
+    EXM[k]={fr,en};
+  }else{
+    delete EXM[k];
+    delete EX[k];
+  }
+  saveExamples();
+  closeExEdit();
+  render();
+}
+function delExEdit(){
+  if(!editModal)return;
+  const k=exKey(editModal.c.french);
+  delete EXM[k];
+  delete EX[k];
+  saveExamples();
+  closeExEdit();
+  render();
+}
+function renderModal(){
+  const old=$('#ex-modal');if(old)old.remove();
+  if(!editModal)return;
+  const d=document.createElement('div');
+  d.id='ex-modal';d.className='mbg';
+  d.onclick=e=>{if(e.target===d)closeExEdit()};
+  d.innerHTML=`<div class=mdl>
+    <h2>✎ ${esc(editModal.c.french)}</h2>
+    <label>Phrase d'exemple en français
+      <textarea id=ex-fr placeholder="Écris ou corrige la phrase en français…">${esc(editModal.fr)}</textarea>
+    </label>
+    <label>Traduction anglaise (optionnel)
+      <input type=text id=ex-en placeholder="Traduction anglaise de l'exemple…" value="${esc(editModal.en)}">
+    </label>
+    <div class=mdl-act>
+      ${editModal.hasCustom?`<button class=del onclick="delExEdit()" title="Supprimer l'exemple enregistré">🗑</button>`:''}
+      <button onclick="closeExEdit()">Annuler</button>
+      <button class=pri onclick="saveExEdit()">Enregistrer</button>
+    </div>
+  </div>`;
+  document.body.appendChild(d);
+  $('#ex-fr')?.focus();
 }
 
 /* ---------- Chargement des decks (Cache instantané + synchro Google Drive & GitHub) ---------- */
@@ -302,7 +591,7 @@ async function loadGithub(){
 async function load(keepOnEmpty){
   loadErr='';
   const u=drvUrl();
-  const [gh,drRes]=await Promise.all([loadGithub(),u?loadDrive(u):Promise.resolve({cards:[],fromNet:true})]);
+  const [gh,drRes]=await Promise.all([loadGithub(),u?loadDrive(u):Promise.resolve({cards:[],fromNet:true}),loadRepoExamples()]);
   const combined=[...gh,...drRes.cards];
   if(combined.length>0||!keepOnEmpty||!cards.length){
     setCards(combined);
@@ -325,7 +614,7 @@ function speakText(txt){
   s.speak(u);
 }
 function speak(i,ev){if(ev)ev.stopPropagation();if(cards[i])speakText(cards[i].french)}
-function speakEx(i,ev){if(ev)ev.stopPropagation();const ex=cards[i]&&getExample(cards[i]);if(ex)speakText(ex.text)}
+function speakEx(i,ev){if(ev)ev.stopPropagation();const ex=cards[i]&&getExample(cards[i]);if(ex)speakText(ex.fr)}
 
 /* ---------- Tags personnalisés ---------- */
 function tagIdx(i){
@@ -346,7 +635,6 @@ function pick(n){
 function start(){
   const m=S.sm||'std',q=pick(m==='win'?(S.wz||0):S.size);if(!q.length)return;dd='';
   sess={q,total:q.length,done:0,fail:0,flip:false,rq:new Set(),t0:Date.now(),mode:m};
-  prefetchExamples(q);
   render();
 }
 function quit(){sess=null;render()}
@@ -354,8 +642,7 @@ function flip(){
   sess.flip=true;
   const c=sess.q[0];
   if(S.auto)speak(cards.indexOf(c));
-  if(S.gkey&&!c.example&&!S.ex[c.id])genAiExample(c,false);
-  prefetchExamples(sess.q.slice(1));
+  lookupOnFlip(c);
   review(1);
 }
 function rate(r){
@@ -368,9 +655,7 @@ function rate(r){
   }else{
     sess.done++;if(r===0&&!sess.rq.has(c.id)){sess.rq.add(c.id);sess.q.push(c);sess.total++}
   }
-  sess.flip=false;
-  prefetchExamples(sess.q);
-  render();
+  sess.flip=false;render();
 }
 
 /* ---------- Rendu & Vues ---------- */
@@ -393,26 +678,20 @@ function review(anim){
   setLock(true);
   const c=sess.q[0],i=cards.indexOf(c),g=gl(c),p=sess.done/sess.total*100;
   const top=`<div class=top><button class=x onclick="quit()">✕</button><div class=bar><i style="width:${p}%"></i></div><span>${sess.done}/${sess.total}${sess.mode==='win'&&sess.fail?' · '+sess.fail+' ✗':''}</span></div>`;
-  const ex=getExample(c),loadingAi=exBusy.has(c.id),hasKey=!!(S.gkey||'').trim(),errAi=exErr[c.id];
-  let exHtml='';
-  if(ex){
-    const badge=loadingAi?'<span class=ex-pill>✨ génération…</span>':ex.src==='ai'?'<span class=ex-pill>✨ IA</span>':'';
-    exHtml=`<div class=ex-box>
+  const ex=getExample(c);
+  const exHtml=ex
+    ?`<div class=ex-box>
       <div class=ex-hd>
         <span>Exemple</span>
         <div class=ex-act>
-          ${badge}
-          ${hasKey&&ex.src!=='sheet'?`<button class=ex-mini onclick="regenEx(${i})" title="Générer une autre phrase">↻</button>`:''}
+          <button class=ex-mini onclick="openExEdit(${i})" title="Modifier l'exemple">✎</button>
           <button class=ex-mini onclick="speakEx(${i})" title="Écouter l'exemple">🔊</button>
         </div>
       </div>
-      <div class=ex-txt>${esc(ex.text)}</div>
-    </div>`;
-  }else if(loadingAi){
-    exHtml=`<div class=ex-box><div class=ex-hd><span>Exemple</span><span class=ex-pill>✨ génération…</span></div><div class=mu>Création d'une phrase naturelle…</div></div>`;
-  }else if(hasKey){
-    exHtml=`<div class=ex-box><div class=ex-hd><span>Exemple</span><button class=ex-mini onclick="regenEx(${i})">✨ Générer</button></div>${errAi?`<div class=mu>${esc(errAi)}</div>`:''}</div>`;
-  }
+      <div class=ex-txt>${esc(ex.fr)}</div>
+      ${ex.en?`<div class=ex-en>${esc(ex.en)}</div>`:''}
+    </div>`
+    :'';
   const back=`<div class="card bk ${anim?'in':''}">
     <div class=bk-scroll>
       <div class=bk-inner>
@@ -432,6 +711,7 @@ function review(anim){
       <span class=chip>${esc(c.deck)}</span>
       ${tg(c).map(t=>`<span class=chip>${esc(t)}</span>`).join('')}
       <span class=chip onclick="tagIdx(${i})">🏷 tag</span>
+      ${!ex?`<span class=chip onclick="openExEdit(${i})">✎ exemple</span>`:''}
     </div>
   </div>
   <div class=rate>${['Oublié','Difficile','Bien','Facile'].map((t,r)=>`<button style="background:var(--g${'FDBA'[r]})" onclick="rate(${r})">${t}<small>→ ${GR[nl(stt(c).l,r)]}</small></button>`).join('')}</div>`;
@@ -487,7 +767,11 @@ function listV(){
   fillList();
 }
 function fillList(){
-  const t=qs.trim().toLowerCase(),v=cards.filter(c=>!t||[c.french,c.english,c.chinese,c.example,(S.ex&&S.ex[c.id])||'',c.deck,...tg(c)].join(' ').toLowerCase().includes(t));
+  const t=qs.trim().toLowerCase(),v=cards.filter(c=>{
+    if(!t)return true;
+    const ex=getExample(c);
+    return [c.french,c.english,c.chinese,ex?ex.fr:'',ex?ex.en:'',c.deck,...tg(c)].join(' ').toLowerCase().includes(t);
+  });
   $('#ls').innerHTML=v.slice(0,300).map(c=>{const i=cards.indexOf(c),g=gl(c),tgs=tg(c);
     return `<div class=it onclick="tagIdx(${i})">
       <span class=h>${esc(c.french)}</span>
@@ -510,8 +794,19 @@ function fmtSync(ts){
 }
 function setV(){
   const d={};cards.forEach(c=>d[c.deck]=(d[c.deck]||0)+1);
-  const u=drvUrl(),gk=(S.gkey||'').trim(),exCount=Object.keys(S.ex||{}).length;
-  const missingEx=cards.filter(c=>!c.example&&!S.ex[c.id]).length;
+  const u=drvUrl(),gk=(S.gkey||'').trim();
+  const totalUniq=new Set(cards.map(c=>exKey(c.french))).size;
+  const missing=missingExampleCards().length;
+  const have=Math.max(0,totalUniq-missing);
+  const repoCount=Object.keys(REPO_EX).length;
+  const dlBlock=dlState.run
+    ?`<div class=dl-box>
+        <div class=dl-row><span>Téléchargement en cours…</span><span>${dlState.done}/${dlState.total} · ${dlState.found} trouvé${dlState.found>1?'s':''}</span></div>
+        <div class=bar><i style="width:${dlState.total?Math.round(dlState.done/dlState.total*100):0}%"></i></div>
+      </div>
+      <button class="btn stop" onclick="stopDownloadExamples()">⏹ Arrêter</button>`
+    :`<button class=btn ${missing===0?'disabled':''} onclick="downloadAllExamples()">⬇ Télécharger les exemples hors ligne${missing?` (${missing} manquant${missing>1?'s':''})`:' (tout est complet)'}</button>`;
+
   $('#view').innerHTML=`<h1>Réglages</h1>
   <label class="btn set-row"><span>Audio au retournement</span><input type=checkbox ${S.auto?'checked':''} onchange="S.auto=this.checked;save()"></label>
   <h3>Vitesse de la voix française</h3>
@@ -520,13 +815,20 @@ function setV(){
   <input type=url id=drvu placeholder="URL Google Apps Script (.../exec?key=...)" value="${esc(u)}" autocomplete="off" spellcheck="false">
   <button class=btn style="margin-top:8px" onclick="saveDrv()">Enregistrer la source et recharger</button>
   ${loadErr?`<p class=err>${esc(loadErr)}</p>`:''}
-  <h3>Phrases d'exemple IA (Gemini gratuit)</h3>
-  <p class=mu>Les exemples déjà présents dans ton Google Sheet sont toujours affichés en priorité. Pour les cartes sans exemple (${missingEx}), renseigne une clé API Google AI Studio (stockée uniquement sur ton appareil) afin de générer de vraies phrases naturelles, puis les garder hors ligne.</p>
-  <input type=password id=gkey placeholder="Clé API Gemini (AIza…)" value="${esc(gk)}" autocomplete="off" spellcheck="false">
-  <button class=btn style="margin-top:8px" onclick="saveKey()">Enregistrer la clé API</button>
-  ${gk&&missingEx?`<button class=btn ${batchBusy?'disabled':''} onclick="fillAllMissingAi()">${batchBusy?'⏳ Génération en cours…':`✨ Générer les ${missingEx} exemples manquants maintenant`}</button>`:''}
-  ${batchMsg?`<p class=mu style="margin:6px 2px">${esc(batchMsg)}</p>`:''}
-  ${exCount?`<button class=btn onclick="clearEx()">Vider les exemples IA en cache (${exCount})</button>`:''}
+  <h3>Phrases d'exemple hors ligne</h3>
+  <p class=mu>${have}/${totalUniq} mot${totalUniq>1?'s':''} avec exemple${repoCount?` · ${repoCount} dans decks/examples.json`:''}. Stockage permanent illimité sur l'appareil (source Tatoeba gratuite).</p>
+  ${dlBlock}
+  ${dlState.msg?`<p class=mu style="margin:6px 2px">${esc(dlState.msg)}</p>`:''}
+  <button class=btn onclick="exportExamplesJson()">Exporter examples.json (pour GitHub)</button>
+  <label class=btn>Importer examples.json<input type=file accept=".json,application/json" hidden onchange="importExamplesJson(this.files[0])"></label>
+  <details class=adv>
+    <summary>Option avancée (IA Gemini)</summary>
+    <div class=adv-body>
+      <p class=mu>Optionnel : si tu renseignes une clé API Gemini (stockée uniquement sur cet appareil), elle sert de secours pendant le téléchargement uniquement pour les expressions introuvables sur Tatoeba.</p>
+      <input type=password id=gkey placeholder="Clé API Gemini (optionnel)" value="${esc(gk)}" autocomplete="off" spellcheck="false">
+      <button class=btn style="margin-top:8px" onclick="saveKey()">Enregistrer la clé API</button>
+    </div>
+  </details>
   <h3>Decks · ${cards.length} cartes${fmtSync(lastSync)}</h3>
   ${Object.entries(d).sort((a,b)=>collate(a[0],b[0])).map(([k,n])=>`<div class=it style="cursor:default"><div class=m>${esc(k)}</div><span class=mu>${n}</span></div>`).join('')||'<p class=mu>Aucun deck</p>'}
   <button class=btn onclick="reload()">↻ Recharger les decks</button>
@@ -544,8 +846,7 @@ async function saveDrv(){
   await idbSet('drv_cache',null);
   await reload();
 }
-function saveKey(){S.gkey=($('#gkey').value||'').trim();batchMsg='';save();alert(S.gkey?'Clé API enregistrée sur cet appareil.':'Clé API retirée.');setV()}
-function clearEx(){if(confirm('Effacer les exemples générés par IA en cache ?')){S.ex={};batchMsg='';save();setV()}}
+function saveKey(){S.gkey=($('#gkey').value||'').trim();save();alert(S.gkey?'Clé API enregistrée sur cet appareil.':'Clé API retirée.');setV()}
 async function upd(){try{const r=await navigator.serviceWorker.getRegistrations();await Promise.all(r.map(x=>x.unregister()));const k=await caches.keys();await Promise.all(k.filter(x=>x!=='frcards-data').map(x=>caches.delete(x)))}catch(e){}location.reload()}
 async function reload(){$('#view').innerHTML='<p class=mu>Chargement…</p>';await load(true);render()}
 function exp(){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(S)],{type:'application/json'}));a.download='frcards-progress-'+new Date().toISOString().slice(0,10)+'.json';a.click()}
@@ -610,9 +911,13 @@ function tableV(){
   if(cards.length)tFill();
 }
 function tFill(){
-  const t=tq.trim().toLowerCase(),r=vis().filter(c=>!t||[c.french,c.english,c.chinese,c.example,(S.ex&&S.ex[c.id])||'',c.deck,...tg(c)].join(' ').toLowerCase().includes(t));
+  const t=tq.trim().toLowerCase(),r=vis().filter(c=>{
+    if(!t)return true;
+    const ex=getExample(c);
+    return [c.french,c.english,c.chinese,ex?ex.fr:'',ex?ex.en:'',c.deck,...tg(c)].join(' ').toLowerCase().includes(t);
+  });
   $('#tn').textContent=pl(r.length,'carte')+' · touche un mot en français pour l\'entendre';
-  $('#tbd').innerHTML=r.map(c=>{const ex=getExample(c);return `<div class=tr><b class=h onclick="speak(${c.i})">${esc(c.french)}</b><span class=e>${esc(c.english)}</span><span class=z>${esc(c.chinese)}</span><span class=ex>${ex?esc(ex.text):'—'}</span></div>`}).join('');
+  $('#tbd').innerHTML=r.map(c=>{const ex=getExample(c);return `<div class=tr><b class=h onclick="speak(${c.i})">${esc(c.french)}</b><span class=e>${esc(c.english)}</span><span class=z>${esc(c.chinese)}</span><span class=ex>${ex?esc(ex.fr):'—'}</span></div>`}).join('');
 }
 
 /* ---------- Quiz & Mode Audio ---------- */
@@ -644,7 +949,7 @@ function quizV(){
   const head=Q.aud&&!a
     ?`<button class=spk style="width:80px;height:80px;font-size:36px" onclick="speak(${x.c.i})">🔊</button><p class=mu style="margin-top:8px">Écoute le mot en français, puis choisis la bonne réponse</p>`
     :`<div class=big style="${fz(x.c.french,34,true)}">${esc(x.c.french)}</div>`
-      +(a?`<div class=mu style="font-size:14.5px;color:var(--tx)">${esc(trPair(x.c))}</div>${ex?`<div class=mu style="font-style:italic;max-width:460px;font-size:13px">${esc(ex.text)}</div>`:''}`
+      +(a?`<div class=mu style="font-size:14.5px;color:var(--tx)">${esc(trPair(x.c))}</div>${ex?`<div class=mu style="font-style:italic;max-width:460px;font-size:13px">${esc(ex.fr)}</div>`:''}`
         :'<p class=mu style="margin-top:4px">Choisis la bonne traduction</p>');
   const optHtml=(o,k)=>{
     const cls='opt'+(a?(o.id===x.c.id?' ok':k===Q.sel?' ko':' dim'):'');
@@ -747,7 +1052,7 @@ function memoV(){
   }).join('');
   const lastEx=M.last?getExample(M.last):null;
   const fb=M.last
-    ?`<div class=mfb onclick="speak(${M.last.i})"><b class=h>${esc(M.last.french)}</b><div class=m>${esc(trPair(M.last))}${lastEx?`<small>${esc(lastEx.text)}</small>`:''}</div><span>🔊</span></div>`
+    ?`<div class=mfb onclick="speak(${M.last.i})"><b class=h>${esc(M.last.french)}</b><div class=m>${esc(trPair(M.last))}${lastEx?`<small>${esc(lastEx.fr)}</small>`:''}</div><span>🔊</span></div>`
     :`<div class="mfb empty"><span class=mu>Associe chaque mot français à sa traduction</span></div>`;
   const nextBtn=allDone
     ?(M.bi+1<M.boards.length
@@ -772,7 +1077,7 @@ function mEnd(){
 }
 
 /* ---------- Démarrage instantané + synchronisation silencieuse ---------- */
-document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;sess=null;Q=null;mClear();M=null;dd='';render()});
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.t;sess=null;Q=null;mClear();M=null;dd='';closeExEdit();render()});
 
 (async function boot(){
   const syncCache=readCardsCacheSync();
@@ -784,11 +1089,19 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.
     $('#view').innerHTML='<p class=mu>Chargement…</p>';
   }
 
-  const [idbState,idbCards]=await Promise.all([idbGet('state'),idbGet('cards_cache')]);
+  const [idbState,idbCards,idbEx,idbRepoEx]=await Promise.all([
+    idbGet('state'),idbGet('cards_cache'),idbGet('examples_store'),idbGet('repo_examples')
+  ]);
   if(idbState&&!S.drv&&idbState.drv){
     S={...idbState,...S,drv:idbState.drv,c:Object.keys(S.c||{}).length?S.c:(idbState.c||{})};
     try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
   }
+  if(idbEx&&typeof idbEx==='object'){
+    EX={...(idbEx.ex||{}),...EX};
+    EXM={...(idbEx.exm||{}),...EXM};
+  }
+  if(idbRepoEx&&typeof idbRepoEx==='object')REPO_EX=idbRepoEx;
+
   if(!cards.length&&idbCards&&Array.isArray(idbCards.cards)&&idbCards.cards.length){
     setCards(idbCards.cards);
     lastSync=idbCards.ts||0;
@@ -797,9 +1110,10 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.
   }
 
   const prevSig=cards.map(c=>c.id+'|'+c.english+'|'+c.chinese+'|'+c.example).join('\n');
+  const prevRepoN=Object.keys(REPO_EX).length;
   await load(true);
   const nextSig=cards.map(c=>c.id+'|'+c.english+'|'+c.chinese+'|'+c.example).join('\n');
-  if(!sess&&!Q&&!M&&(nextSig!==prevSig||!syncCache))render();
+  if(!sess&&!Q&&!M&&(nextSig!==prevSig||Object.keys(REPO_EX).length!==prevRepoN||!syncCache))render();
 })();
 
 window.speechSynthesis?.getVoices();
