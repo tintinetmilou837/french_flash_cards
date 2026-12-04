@@ -1,26 +1,28 @@
 # Cartes Français – Flashcards de vocabulaire français
 
-Application web installable (PWA) pour réviser son vocabulaire français depuis un Google Sheet (chaque onglet = un deck) et/ou des fichiers `.csv` sur GitHub, avec traduction en anglais et en chinois, phrases d'exemple hors ligne et prononciation audio en français.
+Application web installable (PWA) synchronisée directement avec votre Google Sheet : chaque onglet (sauf `Template`) devient un filtre dans l'application, dans l'ordre exact de gauche à droite.
 
-## Contenu du dépôt
-- `index.html`, `app.js`, `style.css` : l'application
-- `sw.js`, `manifest.webmanifest`, `icons/` : installation sur écran d'accueil et fonctionnement hors ligne
-- `decks/` : fichiers `.csv` optionnels et fichier permanent `decks/examples.json`
-- `google-apps-script/Code.gs` : script Google Apps Script à coller dans votre Google Sheet
+## Structure attendue du Google Sheet
+- **Onglet `Template`** : automatiquement ignoré.
+- **Tous les autres onglets visibles** : deviennent des filtres dans le menu déroulant, du plus à gauche (tout en haut) au plus à droite (en bas).
+- **Colonnes** :
+  - **Colonne A** : Mot en français
+  - **Colonne C** : Mot en anglais
+  - **Colonne D** : Mot en mandarin
+  - **Colonne E** : Nature du mot
+  - **Colonne F** : Exemple en français
 
-## Mise à jour de l'application
-1. Remplacez les fichiers modifiés à la racine du dépôt GitHub (*Add file → Upload files → Commit changes*), sans écraser votre dossier `decks/`.
-2. Patientez ~1 minute, puis ouvrez l'app sur iPhone → **Réglages → Forcer la mise à jour de l'application** jusqu'à voir la nouvelle version en bas de la page.
+## Cartes & Modes
+- **Recto** : mot en français uniquement.
+- **Verso** : mot en français, audio en français (`🔊`), nature du mot, traduction en anglais (`EN`), traduction en mandarin (`中文`) et exemple en français (avec son bouton audio `🔊`).
+- **Synchronisation automatique** : chaque nouvel onglet ajouté à gauche dans Google Sheets apparaît automatiquement en haut du menu déroulant à l'ouverture de l'app (ou via **Réglages → ↻ Recharger les onglets et nouveaux mots**), et reste disponible hors ligne.
 
-## Phrases d'exemple hors ligne (100 % permanent)
-- **Stockage permanent illimité** : les exemples téléchargés ou édités sont enregistrés durablement sur votre appareil (IndexedDB + localStorage), sans plafond et sans jamais mettre en cache les erreurs hors ligne.
-- **Téléchargement en une fois (gratuit, via Tatoeba)** : dans **Réglages → Phrases d'exemple hors ligne**, appuyez sur **⬇ Télécharger les exemples hors ligne** pour récupérer en une passe des phrases naturelles en français (avec traduction anglaise quand disponible) pour tous vos mots manquants, avec compteur en direct et bouton **⏹ Arrêter**.
-- **Synchronisation permanente via GitHub (`decks/examples.json`)** : une fois le téléchargement terminé, appuyez sur **Exporter examples.json (pour GitHub)** puis déposez ce fichier dans `decks/examples.json` sur GitHub (ou importez-le directement sur un autre appareil). L'application le charge automatiquement et `sw.js` le conserve hors ligne en permanence — plus aucun appel réseau n'est nécessaire.
-- **Édition manuelle (`✎`)** : au verso de chaque carte, appuyez sur `✎` (ou `✎ exemple` si la carte n'en a pas encore) pour ajouter ou corriger une phrase d'exemple et sa traduction anglaise.
-- **Priorité d'affichage** : Édition manuelle → Colonne exemple du Google Sheet → `decks/examples.json` → Cache téléchargé sur l'appareil.
-- **Option avancée (IA Gemini)** : repliée dans Réglages, entièrement optionnelle, pour servir uniquement de secours sur les expressions introuvables sur Tatoeba.
+## Formatage automatique des onglets datés
+- Un onglet nommé `04122026` s'affiche automatiquement **`1 - 4 déc. 2026`** dans le menu déroulant, sur les cartes et dans les réglages.
+- Lorsque vous ajoutez un nouvel onglet daté à gauche la semaine suivante (ex. `11122026`), il s'affiche automatiquement **`2 - 11 déc. 2026`** tout en haut du menu déroulant, sans jamais casser la progression des onglets précédents.
 
-## Modes et fonctionnement
-- **Recto** : mot en français uniquement. **Verso** (ajusté à l'écran sans défilement) : mot en français, audio `fr-FR`, traductions EN et 中文, phrase d'exemple (avec son audio `🔊` et édition `✎`), tags.
-- **Modes** : Standard (répétition espacée F→A), Réussite, Quiz, Audio, Mémo (4×4) et Tableau.
-- **Decks instantanés** : vos cartes restent affichées dès l'ouverture depuis le cache local ; la synchronisation Google Drive se fait silencieusement en arrière-plan.
+## Onglet Conjugaison (v8)
+- **Banque de 500 phrases 100 % hors ligne** réparties en **3 niveaux de difficulté** : Débutant (170), Intermédiaire (170) et Avancé (160).
+- **Suivi complet** : maîtrise par niveau, taux de réussite détaillé par temps grammatical, intégration dans l'onglet **Historique** et bouton **Revoir mes erreurs**.
+- **Tests de 10 phrases** avec mélange automatique des temps (présent, passé composé, imparfait, futur proche, futur simple, conditionnel présent/passé, plus-que-parfait, futur antérieur, subjonctif présent/passé, impératif, passé simple, gérondif).
+- **Règle de conjugaison systématique** affichée à chaque vérification, avec prononciation audio de la phrase complète.
