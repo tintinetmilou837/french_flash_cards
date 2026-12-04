@@ -1,5 +1,5 @@
 'use strict';
-const VER='v8 · 4 déc. 2026',KEY='frcards.v1',CACHE_KEY='fr.cards_cache',GR=['F','E','D','C','B','A'],IV=[.007,1,3,7,14,30],DAY=864e5;
+const VER='v10 · 4 déc. 2026',KEY='frcards.v1',CACHE_KEY='fr.cards_cache',GR=['F','E','D','C','B','A'],IV=[.007,1,3,7,14,30],DAY=864e5;
 const DRV_URL=''; // Optionnel : colle ici l'URL de ton Google Apps Script (laisse vide sur un dépôt public et renseigne-la dans Réglages)
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -313,7 +313,12 @@ function rate(r){
 }
 
 /* ---------- Rendu & Vues ---------- */
-function setLock(on){document.body.classList.toggle('in-session',!!on)}
+function syncVp(){
+  if(!document.body.classList.contains('in-session')){document.body.style.height='';return}
+  if(window.visualViewport){document.body.style.height=window.visualViewport.height+'px';window.scrollTo(0,0)}
+}
+function setLock(on){document.body.classList.toggle('in-session',!!on);syncVp()}
+if(window.visualViewport){window.visualViewport.addEventListener('resize',syncVp);window.visualViewport.addEventListener('scroll',syncVp)}
 function render(){
   document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===tab));
   $('nav').style.display=sess||Q||M||CJ?'none':'';
@@ -543,7 +548,7 @@ function statsV(){
 }
 
 /* ---------- Mode Tableau ---------- */
-function rmSeg(){return `<div class=seg style="margin-bottom:14px">${[['f','Flashcards'],['t','Tableau']].map(([k,t])=>`<button class="${(S.rm||'f')===k?'on':''}" onclick="S.rm='${k}';save();dd='';render()">${t}</button>`).join('')}</div>`}
+function rmSeg(){return `<div class=seg style="margin-bottom:10px">${[['f','Flashcards'],['t','Tableau']].map(([k,t])=>`<button class="${(S.rm||'f')===k?'on':''}" onclick="S.rm='${k}';save();dd='';render()">${t}</button>`).join('')}</div>`}
 function tableV(){
   $('#view').innerHTML=`<h1>Cartes Français</h1>${rmSeg()}${cards.length?fsel()+lsel():''}`+(!cards.length?'<p class=mu>Aucune carte chargée.</p>':
   `<input type=search placeholder="Rechercher dans le tableau" value="${esc(tq)}" oninput="tq=this.value;tFill()" style="margin-top:12px"><p class=mu id=tn style="margin:10px 2px"></p>

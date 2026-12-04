@@ -21,7 +21,7 @@ Application web installable (PWA) synchronisée directement avec votre Google Sh
 - Un onglet nommé `04122026` s'affiche automatiquement **`1 - 4 déc. 2026`** dans le menu déroulant, sur les cartes et dans les réglages.
 - Lorsque vous ajoutez un nouvel onglet daté à gauche la semaine suivante (ex. `11122026`), il s'affiche automatiquement **`2 - 11 déc. 2026`** tout en haut du menu déroulant, sans jamais casser la progression des onglets précédents.
 
-## Onglet Conjugaison (v8)
+## Mise à jour affichage Réviser & Conjugaison (v10)
 - **Banque de 500 phrases 100 % hors ligne** réparties en **3 niveaux de difficulté** : Débutant (170), Intermédiaire (170) et Avancé (160).
 - **Suivi complet** : maîtrise par niveau, taux de réussite détaillé par temps grammatical, intégration dans l'onglet **Historique** et bouton **Revoir mes erreurs**.
 - **Tests de 10 phrases** avec mélange automatique des temps (présent, passé composé, imparfait, futur proche, futur simple, conditionnel présent/passé, plus-que-parfait, futur antérieur, subjonctif présent/passé, impératif, passé simple, gérondif).
