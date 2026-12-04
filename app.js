@@ -1,5 +1,5 @@
 'use strict';
-const VER='v10 · 4 déc. 2026',KEY='frcards.v1',CACHE_KEY='fr.cards_cache',GR=['F','E','D','C','B','A'],IV=[.007,1,3,7,14,30],DAY=864e5;
+const VER='v11 · 4 déc. 2026',KEY='frcards.v1',CACHE_KEY='fr.cards_cache',GR=['F','E','D','C','B','A'],IV=[.007,1,3,7,14,30],DAY=864e5;
 const DRV_URL=''; // Optionnel : colle ici l'URL de ton Google Apps Script (laisse vide sur un dépôt public et renseigne-la dans Réglages)
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -74,26 +74,34 @@ const collate=(x,y)=>x.localeCompare(y,'fr',{numeric:true});
 // Conserve l'ordre exact des onglets du Google Sheet (de gauche à droite : les plus à gauche tout en haut)
 const decksL=()=>[...new Set(cards.map(c=>c.deck))];
 const MONTHS_FR=['janv.','févr.','mars','avr.','mai','juin','juil.','août','sept.','oct.','nov.','déc.'];
-function parseDateTab(name){
-  const m=String(name||'').trim().match(/^(\d{2})(\d{2})(\d{4})$/);
-  if(!m)return null;
-  const d=Number(m[1]),mo=Number(m[2]),y=Number(m[3]);
-  if(mo<1||mo>12||d<1||d>31||y<2000||y>2099)return null;
+function parseDateInfo(name){
+  const str=String(name||'').trim().replace(/[／]/g,'/').replace(/[－–—]/g,'-');
+  let d,mo,y;
+  let m=str.match(/^(\d{1,2})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*(\d{2,4})$/)||str.match(/^(\d{2})(\d{2})(\d{4})$/);
+  if(m){d=Number(m[1]);mo=Number(m[2]);y=Number(m[3]);if(y<100)y+=2000}
+  else{
+    m=str.match(/^(\d{4})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*(\d{1,2})$/);
+    if(m){y=Number(m[1]);mo=Number(m[2]);d=Number(m[3])}
+  }
+  if(!m||mo<1||mo>12||d<1||d>31||y<2000||y>2099)return null;
   const dt=new Date(y,mo-1,d);
   if(dt.getFullYear()!==y||dt.getMonth()!==mo-1||dt.getDate()!==d)return null;
-  return `${d} ${MONTHS_FR[mo-1]} ${y}`;
+  return {ts:dt.getTime(),label:`${d} ${MONTHS_FR[mo-1]} ${y}`};
 }
 function deckLabel(raw){
   const s=String(raw||'').trim();
-  const formatted=parseDateTab(s);
-  if(!formatted)return s;
+  const info=parseDateInfo(s);
+  if(!info)return s;
   const all=decksL();
-  const dated=all.filter(x=>parseDateTab(x)!==null);
-  const idx=dated.indexOf(s);
-  if(idx<0)return formatted;
+  const dated=all
+    .map((x,pos)=>({key:String(x||'').trim(),pos,info:parseDateInfo(x)}))
+    .filter(o=>o.info!==null)
+    .sort((a,b)=>a.info.ts-b.info.ts||a.pos-b.pos);
+  const idx=dated.findIndex(o=>o.key===s);
+  if(idx<0)return info.label;
   const manualMax=Math.max(0,...all.map(x=>{const m=String(x||'').trim().match(/^(\d+)\s*-\s*/);return m?Number(m[1]):0}));
-  const num=manualMax+(dated.length-idx);
-  return `${num} - ${formatted}`;
+  const num=manualMax+idx+1;
+  return `${num} - ${info.label}`;
 }
 const act=()=>{const d=decksL();return (S.fd||[]).filter(x=>d.includes(x))};
 const tagsAll=()=>{const a=act();return [...new Set(cards.filter(c=>!a.length||a.includes(c.deck)).flatMap(tg))].sort(collate)};

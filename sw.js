@@ -1,4 +1,4 @@
-const V='frcards-v10',D='frcards-data',SHELL=['./','index.html','style.css','conjugaison.js','app.js','manifest.webmanifest','icons/icon-192.png','icons/icon-512.png'];
+const V='frcards-v11',D='frcards-data',SHELL=['./','index.html','style.css','conjugaison.js','app.js','manifest.webmanifest','icons/icon-192.png','icons/icon-512.png'];
 self.addEventListener('install',e=>{
   e.waitUntil(caches.open(V).then(c=>c.addAll(SHELL.map(u=>new Request(u,{cache:'reload'})))));
   self.skipWaiting();
